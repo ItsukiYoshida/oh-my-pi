@@ -306,9 +306,12 @@ function workspaceDirectoryHandler(verb: "add" | "remove"): SlashCommandSpec["ha
 	};
 }
 
+type MoveRuntime = Omit<SlashCommandRuntime, "refreshCommands" | "reloadPlugins"> &
+	Partial<Pick<SlashCommandRuntime, "refreshCommands" | "reloadPlugins">>;
+
 /** Re-scope the process to `cwd`; returns the memory warning for the caller to report once the move settled. */
 async function rescopeHeadlessToCwd(
-	runtime: SlashCommandRuntime,
+	runtime: MoveRuntime,
 	cwd: string,
 	options?: CwdRescopeOptions,
 ): Promise<string | undefined> {
@@ -318,18 +321,29 @@ async function rescopeHeadlessToCwd(
 	return memoryWarning;
 }
 
+async function fatalMoveFailure(text: string, runtime: MoveRuntime): Promise<SlashCommandResult> {
+	await runtime.output(text);
+	if (runtime.session.isStreaming) {
+		// A tool-loop boundary cannot await disposal of its own active loop.
+		// Fail closed instead of resuming with an inconsistent workspace.
+		void runtime.session.abort({ reason: text });
+		throw new Error(text);
+	}
+	await runtime.session.dispose();
+	return commandConsumed();
+}
+
 /** A move rollback failed: re-align the workspace to wherever the session ended up and report it. */
-async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError: unknown): Promise<SlashCommandResult> {
+async function reportFailedRollback(runtime: MoveRuntime, rollbackError: unknown): Promise<SlashCommandResult> {
 	const actual = runtime.sessionManager.getCwd();
 	let memoryWarning: string | undefined;
 	try {
 		memoryWarning = await rescopeHeadlessToCwd(runtime, actual, { restore: true });
 	} catch {
-		await runtime.output(
+		return fatalMoveFailure(
 			`Move failed and rollback failed: ${errorMessage(rollbackError)} (failed to re-align workspace to ${actual}; process remains at source while session is at ${actual})`,
+			runtime,
 		);
-		await runtime.session.dispose();
-		return commandConsumed();
 	}
 	const result = await usage(
 		`Move failed and rollback failed: ${errorMessage(rollbackError)} (workspace remains at ${actual})`,
@@ -344,8 +358,8 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
  * returns a result only when the move did not complete. The memory warning is reported once the
  * move or its rollback settled, so a failed delivery cannot roll back a committed move.
  */
-async function relocateHeadlessSession(
-	runtime: SlashCommandRuntime,
+export async function relocateHeadlessSession(
+	runtime: MoveRuntime,
 	resolvedPath: string,
 ): Promise<SlashCommandResult | undefined> {
 	try {

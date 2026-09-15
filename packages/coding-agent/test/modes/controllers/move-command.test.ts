@@ -372,6 +372,23 @@ describe("CommandController /move", () => {
 		}
 	});
 
+	it("unwinds an agent move before awaiting shutdown of its own active loop", async () => {
+		const { ctx, rollbackMove } = createMoveContext("/source");
+		const stopped = Promise.withResolvers<void>();
+		Object.defineProperty(ctx.session, "isStreaming", { value: true });
+		ctx.session.abort = vi.fn(() => stopped.promise);
+		ctx.applyCwdChange = vi.fn(async () => false);
+		rollbackMove.mockRejectedValueOnce(new Error("rollback denied"));
+		ctx.shutdown = vi.fn(() => stopped.promise);
+		try {
+			expect(await new CommandController(ctx).handleAgentMove("/target")).toBe(false);
+			expect(ctx.session.abort).toHaveBeenCalled();
+			expect(ctx.shutdown).toHaveBeenCalled();
+		} finally {
+			stopped.resolve();
+		}
+	});
+
 	it.each(["pending settings flush fails", "the BTW migration gate refuses"] as const)(
 		"does not prompt or create a move target when %s",
 		async reason => {
