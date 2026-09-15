@@ -118,6 +118,7 @@ import {
 	isCompactionMethodUsable,
 	type PendingColdCompaction,
 	rankShakeRegionsWithSpotlight,
+	resolveAutoCompactionMethodOrder,
 	resolveCompactionMethodOrder,
 	resolveMethodSettings,
 	resolveSpeculationMethod,
@@ -2900,6 +2901,37 @@ export class SessionMaintenance {
 		}
 	}
 
+	/** No writes or provider calls: reject a shake that cannot reach the recovery band. */
+	#adaptiveShakeCanRecover(contextTokens: number): boolean {
+		const settings = this.#compactionSettings;
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		if (
+			!settings.adaptiveEnabled ||
+			!settings.methodOrder.includes("shake") ||
+			contextWindow <= 0 ||
+			!Number.isFinite(contextTokens) ||
+			this.#host.extensionRunner?.hasHandlers("session_before_compact")
+		) {
+			return false;
+		}
+		// Same branch and config #runAutoShake hands to shake(), so the plan's estimate is what a threshold shake frees.
+		const entries = this.#host.sessionManager.getModelBranch();
+		const wire = this.#thinkingWire();
+		const plan = planProgressiveShake(
+			entries,
+			this.#tokenizer,
+			this.#withPlanProtection<ShakeConfig>({
+				...DEFAULT_SHAKE_CONFIG,
+				keepBoundaryId: this.#readBoundaryId(entries),
+				thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
+			}),
+		);
+		const savings = plan.tokensFreed;
+		const target = Math.floor(resolveThresholdTokens(contextWindow, settings) * COMPACTION_RECOVERY_BAND);
+		logger.debug("Adaptive compaction shake preflight", { contextTokens, savings, target, items: plan.items.length });
+		return savings > 0 && contextTokens - savings <= target;
+	}
+
 	/**
 	 * Start a background speculative compaction when context has entered the
 	 * pre-threshold band `[threshold − lead, threshold)`. The produced summary
@@ -2927,6 +2959,10 @@ export class SessionMaintenance {
 		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
 		const lead = resolveSpeculationLeadTokens(thresholdTokens);
 		if (thresholdTokens - contextTokens > lead) return;
+		if (this.#adaptiveShakeCanRecover(thresholdTokens)) {
+			this.cancelSpeculation();
+			return;
+		}
 		const current = this.#speculation;
 		if (current) {
 			// One run at a time; a bridge result waits for the boundary that commits it.
@@ -3103,6 +3139,10 @@ export class SessionMaintenance {
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return false;
 		const model = this.#model;
 		if (!model) return false;
+		if (this.#adaptiveShakeCanRecover(contextTokens)) {
+			this.cancelSpeculation();
+			return false;
+		}
 		const method = resolveSpeculationMethod(model, settings, {
 			skipRemote: this.#remoteSpeculationFailed(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
@@ -6749,9 +6789,9 @@ export class SessionMaintenance {
 		if (explicitNewContextRequest) return COMPACTION_CHECK_NONE;
 		const methods =
 			options.methodsOverride ??
-			resolveCompactionMethodOrder(
-				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
-			);
+			(reason === "idle"
+				? resolveCompactionMethodOrder(compactionSettings.idleMethodOrder)
+				: resolveAutoCompactionMethodOrder(compactionSettings));
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
 		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
 		const availability = this.#availability();
@@ -6819,6 +6859,13 @@ export class SessionMaintenance {
 					continue;
 				}
 			}
+			if (
+				compactionSettings.adaptiveEnabled &&
+				candidate === "shake" &&
+				!this.#adaptiveShakeCanRecover(options.triggerContextTokens ?? this.#estimateStoredContextTokens())
+			) {
+				continue;
+			}
 			method = candidate;
 			methodIndex = index;
 			break;
@@ -6838,7 +6885,12 @@ export class SessionMaintenance {
 		// only when settings/model changed since arming) never overrides it.
 		const claimedSpec =
 			bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
-		const armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
+		const armedSpec =
+			method === "snapcompact" ||
+			method === "smolscan" ||
+			(compactionSettings.adaptiveEnabled && (method === "shake" || claimedSpec?.method !== method))
+				? undefined
+				: claimedSpec;
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
@@ -7310,7 +7362,17 @@ export class SessionMaintenance {
 								"snapcompact produced too much standing image payload; trying the next preferred compaction method.";
 						}
 						if (snapcompactResult) {
-							const budget = this.#contextTokenBudget(effectiveSettings);
+							const windowBudget = this.#contextTokenBudget(effectiveSettings);
+							const ctxWindow = this.#model?.contextWindow ?? 0;
+							const budget =
+								compactionSettings.adaptiveEnabled && ctxWindow > 0
+									? Math.min(
+											windowBudget,
+											Math.floor(
+												resolveThresholdTokens(ctxWindow, effectiveSettings) * COMPACTION_RECOVERY_BAND,
+											) - (options.pendingContextTokens ?? 0),
+										)
+									: windowBudget;
 							const projected = this.#projectSnapcompactContextTokens(preparation, snapcompactResult);
 							// Reduction check in the encrypted-reasoning-excluded domain so opaque
 							// replay signatures cannot inflate the removable baseline (#10716);

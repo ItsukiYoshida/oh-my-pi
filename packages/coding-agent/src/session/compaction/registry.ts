@@ -151,6 +151,18 @@ export function resolveCompactionMethodOrder(value: unknown): CompactionMethod[]
 	return methods;
 }
 
+const ADAPTIVE_METHOD_PREFERENCE: CompactionMethod[] = ["shake", "remote", "soft", "snapcompact", "handoff"];
+
+/** Adaptive order only reorders enabled methods; manual compaction keeps the user's order. Methods it does not rank keep their configured order after the ranked ones. */
+export function resolveAutoCompactionMethodOrder(settings: CompactionSettings): CompactionMethod[] {
+	const configured = resolveCompactionMethodOrder(settings.methodOrder);
+	if (!settings.adaptiveEnabled) return configured;
+	return [
+		...ADAPTIVE_METHOD_PREFERENCE.filter(method => configured.includes(method)),
+		...configured.filter(method => !ADAPTIVE_METHOD_PREFERENCE.includes(method)),
+	];
+}
+
 /**
  * Convert the selected method into the agent-core engine's compact flags.
  * The engine remains usable by SDK consumers that do not expose the coding
@@ -253,8 +265,11 @@ export function resolveSpeculationMethod(
 	settings: CompactionSettings,
 	{ skipRemote = false, spotlightAvailable }: { skipRemote?: boolean; spotlightAvailable?: boolean } = {},
 ): "remote" | "handoff" | "soft" | undefined {
-	for (const candidate of resolveCompactionMethodOrder(settings.methodOrder)) {
+	for (const candidate of resolveAutoCompactionMethodOrder(settings)) {
 		if (skipRemote && candidate === "remote") continue;
+		// Adaptive shake is gated by a history preflight in SessionMaintenance.
+		// Without that history, expose the first possible speculative fallback.
+		if (settings.adaptiveEnabled && candidate === "shake") continue;
 		const available = isCompactionMethodUsable(candidate, "threshold", model ?? undefined, settings, false, {
 			spotlightAvailable,
 		});

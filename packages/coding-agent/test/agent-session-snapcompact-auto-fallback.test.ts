@@ -185,6 +185,20 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 		}
 	});
 
+	it("uses a text summary after adaptive native compaction fails, before trying an image archive", async () => {
+		const harness = createHarness({
+			provider: "openai",
+			id: "gpt-5",
+			methodOrder: null,
+			settings: { "compaction.adaptiveEnabled": true },
+		});
+		harness.compact.mockRejectedValueOnce(new Error("server compaction unavailable"));
+		harness.triggerThreshold();
+
+		expect((await harness.ended()).action).toBe("context-full");
+		expect(harness.sessionManager.getBranch().find(e => e.type === "compaction")?.method).toBe("soft");
+	});
+
 	const RATE_LIMIT = "429 rate_limit_error retry-after-ms=";
 	it.each([
 		[

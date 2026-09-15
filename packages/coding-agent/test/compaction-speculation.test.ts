@@ -86,6 +86,8 @@ describe("async speculative compaction", () => {
 
 	type HostOptions = {
 		asyncEnabled?: boolean;
+		adaptiveEnabled?: boolean;
+		modelThresholds?: Record<string, string>;
 		methodOrder?: CompactionMethod[];
 		experimental?: boolean;
 		recoveryTools?: boolean;
@@ -97,11 +99,14 @@ describe("async speculative compaction", () => {
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
 			| "extensionRunner"
+			| "shake"
 		>
 	>;
 
 	function createMaintenance({
 		asyncEnabled = true,
+		adaptiveEnabled = false,
+		modelThresholds = {},
 		methodOrder = ["soft"],
 		experimental = false,
 		recoveryTools = true,
@@ -111,8 +116,10 @@ describe("async speculative compaction", () => {
 		maintenanceSettings = Settings.isolated({
 			"compaction.enabled": true,
 			"compaction.asyncEnabled": asyncEnabled,
+			"compaction.adaptiveEnabled": adaptiveEnabled,
 			"compaction.methodOrder": methodOrder,
 			"compaction.thresholdPercent": 50,
+			"compaction.modelThresholds": modelThresholds,
 			"compaction.keepRecentTokens": 1,
 			"compaction.autoContinue": false,
 			"compaction.experimentalContextManagement": experimental,
@@ -250,6 +257,100 @@ describe("async speculative compaction", () => {
 
 	afterAll(() => {
 		authStorage.close();
+	});
+
+	/** Adaptive maintenance whose host shake runs the real shake, so the preflight's prediction is exercised end to end. */
+	const createAdaptive = (options: HostOptions) =>
+		createMaintenance({
+			adaptiveEnabled: true,
+			shake: (mode, opts) => maintenance.shake(mode, opts),
+			...options,
+		});
+
+	const appendRead = (id: string, text: string) => {
+		sessionManager.appendMessage({
+			...assistantMessage("", model),
+			content: [{ type: "toolCall", id, name: "read", arguments: { path: `${id}.txt` } }],
+			stopReason: "toolUse",
+		});
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "read",
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+	};
+
+	it("shakes sufficient recoverable output without starting a speculative provider call", async () => {
+		sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage(userMessage("Keep the user's acceptance criteria."));
+		appendRead("read-old", "old output ".repeat(30_000));
+		sessionManager.appendMessage(userMessage("recent context ".repeat(10_000)));
+		maintenance = createAdaptive({ methodOrder: ["soft", "shake"] });
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("Unnecessary provider call"));
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		expect(maintenance.speculationState).toBe("idle");
+		expect(defer(THRESHOLD)).toBe(false);
+
+		const result = await runThreshold();
+		expect(result.historyRewritten).toBe(true);
+		expect(compactSpy).not.toHaveBeenCalled();
+		const messages = sessionManager.buildSessionContext().messages;
+		expect(messages[0]).toMatchObject({ content: [{ type: "text", text: "Keep the user's acceptance criteria." }] });
+		expect(messages[2]).toMatchObject({ role: "toolResult", toolCallId: "read-old" });
+		expect(JSON.stringify(messages[2])).not.toContain("old output");
+		expect(messages[3]).toMatchObject({ content: [{ type: "text", text: "recent context ".repeat(10_000) }] });
+	});
+
+	it.each(["global", "model"] as const)(
+		"does not rewrite history when shake cannot recover below the %s threshold",
+		async threshold => {
+			appendRead("small-read", "small output ".repeat(2_500));
+			sessionManager.appendMessage(userMessage("recent context ".repeat(10_000)));
+			maintenance = createAdaptive({
+				methodOrder: ["shake", "soft"],
+				modelThresholds: threshold === "model" ? { [`${model.provider}/${model.id}`]: "f20000" } : undefined,
+			});
+			const original = JSON.stringify(sessionManager.getBranch());
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("Provider offline"));
+			await runThreshold(threshold === "model" ? 25_000 : 90_000);
+			expect(compactSpy).toHaveBeenCalled();
+			expect(JSON.stringify(sessionManager.getBranch())).toBe(original);
+		},
+	);
+
+	it("speculates the adaptive text fallback instead of disabling speculation for an image-first preference", async () => {
+		maintenance = createAdaptive({ methodOrder: ["shake", "snapcompact", "soft"] });
+		const compactSpy = stubCompact();
+		const snapSpy = vi.spyOn(snapcompactModule, "compact");
+		await arm();
+		await runThreshold();
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(snapSpy).not.toHaveBeenCalled();
+		expect(lastCompaction()?.method).toBe("soft");
+	});
+
+	it("rejects a reducing image archive that would immediately cross the adaptive threshold again", async () => {
+		maintenance = createAdaptive({ methodOrder: ["snapcompact"] });
+		vi.spyOn(snapcompactModule, "compact").mockImplementation(async preparation => ({
+			summary: "archive ".repeat(45_000),
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		await runThreshold(90_000);
+		expect(compactions()).toHaveLength(0);
+		expect(events).toContain("auto_compaction_end");
+	});
+
+	it("keeps manual image-first selection even when adaptive mode prefers text automatically", async () => {
+		maintenance = createAdaptive({ methodOrder: ["snapcompact", "soft"] });
+		const compactSpy = vi.spyOn(compactionModule, "compact");
+		stubSnapcompact();
+		await maintenance.compact();
+		expect(lastCompaction()?.method).toBe("snapcompact");
+		expect(compactSpy).not.toHaveBeenCalled();
 	});
 
 	it("reminds only near threshold once per experimental window, including the first and reset windows", async () => {
