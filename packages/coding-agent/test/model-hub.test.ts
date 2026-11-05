@@ -98,7 +98,7 @@ function makeModel(provider: string, id: string, kind?: Model["kind"]): Model {
 
 const CHAT = makeModel("test", "chat-model");
 const IMAGE = makeModel("test", "image-model", "image");
-const STT = makeModel("local", "fluid-speech-pro", "stt");
+const STT = makeModel("deepinfra", "fluid-speech-pro", "stt");
 const HAIKU = makeModel("test", "claude-haiku-4.5");
 const MODEL_A = makeModel("test", "model-a");
 const MODEL_B = makeModel("test", "model-b");
@@ -503,6 +503,16 @@ describe("ModelHub", () => {
 			expect(screen(hub)).toContain("OpenRouter ·");
 		});
 
+		test("web and local runners stay out of the browsable lists while roles still resolve to them", () => {
+			const search = makeModel("web", "duckduckgo", "search");
+			const { hub } = createHub([PROV_A, search, makeModel("local", "falcon-h1-90m")], {
+				settings: { modelRoles: { web: "web/duckduckgo" } },
+			});
+			expectText(screen(hub), ["duckduckgo"]); // Roles view: the web role still names its runner
+			press(hub, DOWN); // All models
+			expectText(screen(hub), ["All available models"], ["duckduckgo", "falcon-h1-90m", "Web ·", "Local ·"]);
+		});
+
 		test("keeps focus on a surviving provider when the focused entry vanishes on refresh", async () => {
 			vi.useFakeTimers();
 			// A keyless discoverable local endpoint starts visible ("empty"), then its on-focus
@@ -900,7 +910,7 @@ describe("ModelHub", () => {
 		});
 
 		test("role strip offers only roles the model can fill", () => {
-			const { hub } = createHub([CHAT, makeModel("web", "perplexity", "search")], { scoped: true });
+			const { hub } = createHub([CHAT, makeModel("perplexity", "perplexity", "search")], { scoped: true });
 			press(hub, "\t", ..."chat-model", ENTER);
 			const chatRoles = ["default", "smol", "judge", "retry-fallback"];
 			expectText(footer(hub, 400), chatRoles, ["image", "web", "speech", "dictation"]);

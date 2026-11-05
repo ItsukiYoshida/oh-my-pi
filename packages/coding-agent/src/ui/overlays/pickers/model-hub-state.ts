@@ -184,6 +184,12 @@ export const COMPACTION_INPUT_HINT = "400k base · f400k fixed · 80% · empty r
 export const NAME_INPUT_HINT = "letters, digits, - and _";
 const PROVIDER_REFRESH_DEBOUNCE_MS = 120;
 const RECENT_LIMIT = 15;
+/**
+ * Built-in runner providers (search, speech, tiny models) kept out of the
+ * browsable lists. Not `disabledProviders`: that drops them from the registry,
+ * and the roles and tools that run on them would stop resolving.
+ */
+const UNLISTED_PROVIDERS: ReadonlySet<string> = new Set(["web", "local"]);
 /** Stable key of a Roles-view row (picker item id). */
 export function rolesRowKey(row: RolesRow, index: number): string {
 	switch (row.kind) {
@@ -234,6 +240,8 @@ export class ModelHubState {
 	#roles: RoleAssignments = {};
 	readonly #searchIndex = new ModelSearchIndex();
 	#availableItems: ModelBrowserItem[] = [];
+	/** The shared scope's rows {@link #availableItems} was filtered from; the scope is cached, so identity marks a rebuild. */
+	#scopeItems: ReadonlyArray<ModelBrowserItem> | undefined;
 	#recentItems: ModelBrowserItem[] = [];
 	#recentSelectors: ReadonlySet<string> = new Set();
 	#candidateItems: ModelBrowserItem[] = [];
@@ -719,8 +727,9 @@ export class ModelHubState {
 		this.#buildRolesRows();
 
 		const { mruOrder } = scope;
-		if (this.#availableItems !== scope.availableItems) {
-			this.#availableItems = scope.availableItems;
+		if (this.#scopeItems !== scope.availableItems) {
+			this.#scopeItems = scope.availableItems;
+			this.#availableItems = scope.availableItems.filter(item => !UNLISTED_PROVIDERS.has(item.provider));
 			void runSlicedWork(this.#warmSearch(this.#availableItems));
 		}
 		this.browser.setRoles(this.#roles);
@@ -734,7 +743,7 @@ export class ModelHubState {
 			if (this.#recentItems.length >= RECENT_LIMIT) break;
 		}
 		this.#recentSelectors = new Set(this.#recentItems.map(item => item.selector));
-		this.#buildSidebar(scope.catalogModels, scope.availableItems);
+		this.#buildSidebar(scope.catalogModels, this.#availableItems);
 		// A background rebuild keeps the focused entry's screen row (or its nearest survivor's).
 		if (anchor.index >= 0) {
 			const survivor = this.#entries.findIndex(entry => entry.id === anchor.id);
@@ -781,6 +790,10 @@ export class ModelHubState {
 				locked.delete(provider);
 				unlocked.add(provider);
 			}
+		}
+		for (const provider of UNLISTED_PROVIDERS) {
+			unlocked.delete(provider);
+			locked.delete(provider);
 		}
 		const oauth = new Set(getOAuthProviders().map(provider => provider.id));
 		const providerEntryOf = (providerId: string, isLocked: boolean): SidebarEntry => ({
