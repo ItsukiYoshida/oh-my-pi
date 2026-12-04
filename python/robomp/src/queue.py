@@ -382,7 +382,8 @@ class WorkerPool:
                 "recovered": row.attempts >= 2,
             },
         )
-        if event == "issues" and action in ("opened", "reopened"):
+        # `labeled` is queued only in trigger-label mode; route skips every other label event.
+        if event == "issues" and action in ("opened", "reopened", "labeled"):
             await tasks.triage_issue(
                 settings=self.settings,
                 db=self.db,

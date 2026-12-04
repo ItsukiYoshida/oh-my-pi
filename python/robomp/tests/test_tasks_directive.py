@@ -265,3 +265,54 @@ async def test_handle_pr_conversation_preserves_authorizes_impl_to_run_task(
         "pr_number": 7,
         "run_task_authorizes_impl": True,
     }
+
+
+async def test_triage_issue_hands_the_trigger_label_directive_to_the_agent(
+    db, tmp_path, settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = _workspace(tmp_path)
+    captured: dict[str, object] = {}
+
+    async def fake_attach_thread(
+        _github: object, directive: DirectiveInfo | None, _repo: str, _number: int, *, is_pr: bool
+    ) -> DirectiveInfo | None:
+        return directive
+
+    async def fake_run_task(
+        *, task_kind: str, inputs: object, directive: DirectiveInfo | None = None, **_kwargs: object
+    ) -> None:
+        del inputs
+        captured["task_kind"] = task_kind
+        captured["authorizes_impl"] = directive.authorizes_impl if directive is not None else None
+
+    async def no_closing_prs(_repo: str, _number: int) -> tuple[int, ...]:
+        return ()
+
+    monkeypatch.setattr(tasks, "_attach_thread", fake_attach_thread)
+    monkeypatch.setattr(tasks, "run_task", fake_run_task)
+
+    payload = _payload_with_directive(issue_number=43)
+    del payload["comment"]
+    await tasks.triage_issue(
+        settings=settings,
+        db=db,
+        github=SimpleNamespace(list_closing_pull_requests=no_closing_prs),
+        sandbox=SimpleNamespace(natives_cache=None, ensure_workspace=lambda **_kwargs: workspace),
+        git_transport=SimpleNamespace(),
+        payload=payload,
+        delivery_id="d-label",
+    )
+
+    assert captured == {"task_kind": "triage_issue", "authorizes_impl": True}
+
+
+@pytest.mark.parametrize(
+    ("head_ref", "ours"),
+    [("farm/abc12345/fix-flaky-parser", True), ("feat/my-own-work", False)],
+)
+def test_unmapped_pr_is_ours_only_on_a_bot_branch(head_ref: str, ours: bool) -> None:
+    # The bot may run under its operator's account, so the author alone does not tell
+    # a bot pull request from one the operator pushed by hand.
+    pr = SimpleNamespace(number=900, head_ref=head_ref, author="robomp-bot", head_repo="octo/widget")
+    settings = SimpleNamespace(bot_login="robomp-bot")
+    assert tasks._can_handle_pr_directly(settings=settings, repo_full="octo/widget", pr=pr) is ours
