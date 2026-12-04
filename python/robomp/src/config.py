@@ -132,6 +132,9 @@ class Settings(BaseSettings):
     # treated as authoritative directives without requiring an `@bot` mention.
     # Comma-separated; `@` prefix optional.
     reviewer_bots_raw: str = Field("", alias="ROBOMP_REVIEWER_BOTS")
+    # Opt-in mode. When set, new issues start nothing; the bot works an issue only when a
+    # maintainer adds this label to it.
+    trigger_label_raw: str = Field("", alias="ROBOMP_TRIGGER_LABEL")
 
     # Question auto-close. When the bot answers an issue classified as
     # `question`, the comment is suffixed with a 👎-to-keep-open prompt and a
@@ -312,6 +315,10 @@ class Settings(BaseSettings):
     def reviewer_bots(self) -> frozenset[str]:
         items = [piece.strip().lstrip("@").lower() for piece in self.reviewer_bots_raw.split(",")]
         return frozenset(item for item in items if item)
+
+    @property
+    def trigger_label(self) -> str | None:
+        return self.trigger_label_raw.strip().lower() or None
 
     @property
     def maintainer_logins(self) -> frozenset[str]:

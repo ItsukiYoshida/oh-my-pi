@@ -257,6 +257,11 @@ def _can_handle_pr_directly(*, settings: Settings, repo_full: str, pr: PullReque
             extra={"repo": repo_full, "pr": pr.number, "author": pr.author},
         )
         return False
+    # The bot may run under its operator's own account. Then authorship says nothing, and a
+    # pull request the operator pushed by hand must not be amended; only bot branches are ours.
+    if not pr.head_ref.startswith("farm/"):
+        log.info("skip: unmapped PR is not on a bot branch", extra={"repo": repo_full, "pr": pr.number})
+        return False
     if pr.head_repo.lower() != repo_full.lower():
         log.info(
             "skip: unmapped PR head is not this repo",
@@ -550,7 +555,12 @@ async def triage_issue(
         slot_uid=slot_uid,
         natives_cache=sandbox.natives_cache,
     )
-    await run_task(task_kind="triage_issue", inputs=inputs)
+    # A trigger-label start carries a directive; without it the agent would stop at a comment
+    # for the issue classes that normally wait for a maintainer.
+    directive = _directive_from_payload(payload)
+    if directive is not None:
+        directive = await _attach_thread(github, directive, repo.full_name, issue.number, is_pr=False)
+    await run_task(task_kind="triage_issue", inputs=inputs, directive=directive)
 
 
 async def review_pr(

@@ -216,6 +216,14 @@ def _pr_review_pr(pr: Mapping[str, Any], repo: str, action: str, bot_login: str)
     )
 
 
+# What a maintainer says by adding the trigger label. It reaches the agent as an ordinary
+# directive, so every issue class may end in a pull request, not only bugs and docs.
+_TRIGGER_LABEL_DIRECTIVE = (
+    "I marked this issue for you. Do what the issue asks: implement it and open a pull request, "
+    "or reply with what blocks you if it cannot be done as written."
+)
+
+
 def route(
     event_type: str,
     payload: Mapping[str, Any],
@@ -228,6 +236,7 @@ def route(
     pr_review_enabled: bool = True,
     release_sentinel_enabled: bool = False,
     release_commit_prefix: str = "chore: bump version to ",
+    trigger_label: str | None = None,
 ) -> RouteDecision:
     """Decide whether and how to handle a webhook event.
 
@@ -327,6 +336,34 @@ def route(
         if not isinstance(number, int):
             return RouteDecision("skip", None, repo, None, "issue missing number")
         key = issue_key(repo, number)
+        if trigger_label:
+            # Opt-in mode: a new or reopened issue starts nothing. `labeled` is the only
+            # trigger because GitHub also sends it for labels set while opening the issue;
+            # handling `opened` too would start the same issue twice.
+            added = payload.get("label")
+            added_name = str(added.get("name") or "") if isinstance(added, Mapping) else ""
+            if action == "labeled" and added_name.lower() == trigger_label:
+                if str(issue.get("state") or "open") != "open":
+                    return RouteDecision("skip", None, repo, key, "trigger label on a closed issue")
+                login, _ = _submitter_info({"user": payload.get("sender")})
+                assoc = _effective_association(login, None, payload.get("repository"), repo)
+                if not is_maintainer(login, assoc, maintainers=maintainers):
+                    return RouteDecision("skip", None, repo, key, "trigger label added by a non-maintainer")
+                return RouteDecision(
+                    "queue",
+                    "triage_issue",
+                    repo,
+                    key,
+                    "issues.labeled with the trigger label",
+                    submitter=login,
+                    association=assoc,
+                    directive=True,
+                    directive_body=_TRIGGER_LABEL_DIRECTIVE,
+                    directive_author=login,
+                    directive_authorizes_impl=is_implementation_authorizer(login, assoc, maintainers=maintainers),
+                )
+            if action in ("opened", "reopened", "labeled"):
+                return RouteDecision("skip", None, repo, key, f"issues.{action} without the trigger label")
         if action in ("opened", "reopened"):
             # A reopen is submitter-attributable exactly like an open, and
             # `finalized_issue_comment.md` promises re-triage on reopen, so it

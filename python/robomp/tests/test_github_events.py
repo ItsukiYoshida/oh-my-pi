@@ -1071,3 +1071,84 @@ def test_release_workflow_requires_allowlisted_repo() -> None:
     )
     assert not decision.should_queue
     assert decision.reason == "repo not on allowlist"
+
+
+def _labeled(label: str, *, sender: str = "alice", state: str = "open") -> dict[str, object]:
+    return {
+        "action": "labeled",
+        "label": {"name": label},
+        "sender": {"login": sender},
+        "issue": {"number": 4, "state": state, "user": {"login": "bob"}, "labels": [{"name": label}]},
+        "repository": {"full_name": "octo/widget"},
+    }
+
+
+def _route_opt_in(event: dict[str, object], *, maintainers: frozenset[str] = frozenset({"alice"})):
+    return route("issues", event, allowlist=ALLOWLIST, bot_login=BOT, maintainers=maintainers, trigger_label="agent")
+
+
+def test_route_trigger_label_from_maintainer_starts_authorized_triage() -> None:
+    decision = _route_opt_in(_labeled("Agent"))
+    assert decision.should_queue
+    assert decision.task == "triage_issue"
+    assert decision.issue_key == "octo/widget#4"
+    # The label is the go-ahead: issue classes that normally stop at a comment may open a PR.
+    assert decision.directive
+    assert decision.directive_author == "alice"
+    assert decision.directive_authorizes_impl
+    assert decision.directive_body
+
+
+def test_route_trigger_label_works_when_the_bot_runs_as_the_maintainer() -> None:
+    decision = route(
+        "issues",
+        _labeled("agent", sender=BOT),
+        allowlist=ALLOWLIST,
+        bot_login=BOT,
+        maintainers=frozenset({BOT}),
+        trigger_label="agent",
+    )
+    assert decision.should_queue
+    assert decision.directive_authorizes_impl
+
+
+@pytest.mark.parametrize(
+    ("event", "reason"),
+    [
+        (_labeled("bug"), "issues.labeled without the trigger label"),
+        (_labeled("agent", sender="mallory"), "trigger label added by a non-maintainer"),
+        (_labeled("agent", state="closed"), "trigger label on a closed issue"),
+        (
+            {
+                "action": "opened",
+                "issue": {"number": 4, "user": {"login": "alice"}, "labels": [{"name": "agent"}]},
+                "repository": {"full_name": "octo/widget"},
+            },
+            "issues.opened without the trigger label",
+        ),
+        (
+            {
+                "action": "reopened",
+                "issue": {"number": 4, "user": {"login": "alice"}},
+                "repository": {"full_name": "octo/widget"},
+            },
+            "issues.reopened without the trigger label",
+        ),
+    ],
+)
+def test_route_trigger_label_mode_starts_nothing_else(event: dict[str, object], reason: str) -> None:
+    decision = _route_opt_in(event)
+    assert not decision.should_queue
+    assert decision.reason == reason
+
+
+def test_route_trigger_label_mode_still_cleans_up_closed_issues() -> None:
+    decision = _route_opt_in({"action": "closed", "issue": {"number": 4}, "repository": {"full_name": "octo/widget"}})
+    assert decision.should_queue
+    assert decision.task == "cleanup_workspace"
+
+
+def test_route_without_trigger_label_ignores_labels() -> None:
+    decision = route("issues", _labeled("agent"), allowlist=ALLOWLIST, bot_login=BOT, maintainers=frozenset({"alice"}))
+    assert not decision.should_queue
+    assert decision.reason == "issues.labeled ignored"
