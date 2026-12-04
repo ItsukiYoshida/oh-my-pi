@@ -11,6 +11,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ThinkingLevel = Literal["off", "low", "medium", "high", "xhigh", "max"]
+DEFAULT_PR_BODY_SECTIONS: tuple[str, ...] = ("## Repro", "## Cause", "## Fix", "## Verification")
 
 
 class Settings(BaseSettings):
@@ -139,6 +140,9 @@ class Settings(BaseSettings):
     # scheme. Turn them off on a repository that has a different one; the classification is
     # still recorded locally.
     issue_labels_enabled: bool = Field(True, alias="ROBOMP_ISSUE_LABELS_ENABLED")
+    # Headings a pull request body must contain, comma-separated. The default suits bug
+    # reports against this project; a repository with its own pull request form sets its own.
+    pr_body_sections_raw: str = Field("", alias="ROBOMP_PR_BODY_SECTIONS")
 
     # Question auto-close. When the bot answers an issue classified as
     # `question`, the comment is suffixed with a 👎-to-keep-open prompt and a
@@ -323,6 +327,11 @@ class Settings(BaseSettings):
     @property
     def trigger_label(self) -> str | None:
         return self.trigger_label_raw.strip().lower() or None
+
+    @property
+    def pr_body_sections(self) -> tuple[str, ...]:
+        items = tuple(piece.strip() for piece in self.pr_body_sections_raw.split(",") if piece.strip())
+        return items or DEFAULT_PR_BODY_SECTIONS
 
     @property
     def maintainer_logins(self) -> frozenset[str]:

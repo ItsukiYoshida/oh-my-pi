@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from robomp import tasks
-from robomp.github_client import IssueInfo, RepoInfo
+from robomp.github_client import GitHubError, IssueInfo, RepoInfo, ReviewThreadInfo
 from robomp.tasks import _attach_thread, _directive_from_payload
 from robomp.worker import DirectiveInfo
 

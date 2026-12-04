@@ -8,11 +8,13 @@ side-effects.
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import cache
 from importlib import resources
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from robomp.git_ops import DirtyState
@@ -46,6 +48,16 @@ def render(template: str, scope: Mapping[str, Any]) -> str:
 
 @cache
 def _load(name: str) -> str:
+    # A deployment on another kind of repository (other language, other pull request form,
+    # issues that are tasks rather than bug reports) replaces the prompts it needs to by
+    # putting a file of the same name in ROBOMP_PROMPTS_DIR; the rest stay bundled.
+    # Read from the environment, not from Settings: prompts are rendered by code paths and
+    # tests that have no Settings, and Settings cannot be built without its required secrets.
+    override = os.environ.get("ROBOMP_PROMPTS_DIR", "").strip()
+    if override:
+        candidate = Path(override) / name
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8")
     return resources.files("robomp.prompts").joinpath(name).read_text(encoding="utf-8")
 
 
@@ -364,6 +376,16 @@ def directive(
     )
 
 
+def _render_review_threads(threads: Sequence[Mapping[str, Any]]) -> str:
+    if not threads:
+        return "_(none)_"
+    blocks = []
+    for t in threads:
+        where = f"`{t['path']}`" + (f":L{t['line']}" if t.get("line") else "")
+        blocks.append(f"### Thread {t['id']} — {where} — @{t['author']}\n\n{t['body']}")
+    return "\n\n".join(blocks)
+
+
 def followup_review(
     *,
     repo: RepoInfo,
@@ -373,7 +395,11 @@ def followup_review(
     comment_body: str,
     comment_path: str,
     comment_line_range: str,
+    comment_id: int | None = None,
+    threads: Sequence[Mapping[str, Any]] = (),
 ) -> str:
+    """`threads`: every review thread on the pull request still waiting for the bot's answer
+    (`id` is the thread's first comment; `body`, `author` are its latest comment)."""
     return render(
         _load("followup_review.md"),
         {
@@ -381,11 +407,13 @@ def followup_review(
             "workspace": workspace,
             "pr": {"number": pr_number},
             "comment": {
+                "id": comment_id if comment_id is not None else "",
                 "author": comment_author,
                 "body": comment_body,
                 "path": comment_path,
                 "line_range": comment_line_range,
             },
+            "threads": _render_review_threads(threads),
         },
     )
 

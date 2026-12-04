@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import subprocess
 import threading
@@ -464,6 +465,75 @@ def test_gh_post_comment_propagates_github_error(db: Database, tmp_path: Path) -
         with pytest.raises(RpcCommandError) as exc:
             tool.execute({"body": "hi"}, _ctx())
         assert "422" in str(exc.value)
+    finally:
+        _stop_loop(loop, t)
+
+
+def _review_reply_transport(posts: list[str]) -> httpx.MockTransport:
+    """PR #99 with one review thread: comment 10 and its reply 11."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/graphql":
+            thread = {
+                "isResolved": False,
+                "path": "src/a.py",
+                "line": 3,
+                "comments": {
+                    "nodes": [
+                        {"databaseId": 10, "body": "rename", "author": {"login": "reviewer"}},
+                        {"databaseId": 11, "body": "still wrong", "author": {"login": "reviewer"}},
+                    ]
+                },
+            }
+            data = {"repository": {"pullRequest": {"reviewThreads": {"nodes": [thread]}}}}
+            return httpx.Response(200, json={"data": data})
+        posts.append(f"{request.method} {request.url.path}")
+        return httpx.Response(201, json={"id": 12, "user": {"login": "robomp-bot"}, "body": "done", "created_at": "t"})
+
+    return httpx.MockTransport(handler)
+
+
+def test_gh_post_comment_in_reply_to_answers_in_the_review_thread(db: Database, tmp_path: Path) -> None:
+    posts: list[str] = []
+    bindings, loop, t = _bindings(db, tmp_path, _review_reply_transport(posts))
+    db.set_issue_pr(bindings.issue_key, 99)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_post_comment")
+        # 11 is itself a reply; GitHub only accepts replies to the thread's first comment.
+        result = tool.execute({"body": "done", "in_reply_to": 11}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert posts == ["POST /repos/octo/widget/pulls/99/comments/10/replies"]
+    assert "thread 10" in result
+
+
+def test_gh_post_comment_in_reply_to_unknown_comment_posts_nothing(db: Database, tmp_path: Path) -> None:
+    posts: list[str] = []
+    bindings, loop, t = _bindings(db, tmp_path, _review_reply_transport(posts))
+    db.set_issue_pr(bindings.issue_key, 99)
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_post_comment")
+        with pytest.raises(RpcCommandError, match="no review comment 77 on PR #99"):
+            tool.execute({"body": "done", "in_reply_to": 77}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+
+    assert posts == []
+
+
+def test_gh_open_pr_requires_the_configured_sections(db: Database, tmp_path: Path, settings: Settings) -> None:
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(lambda r: httpx.Response(500)))
+    custom = settings.model_copy(update={"pr_body_sections_raw": "## 対応内容, ## Test"})
+    bindings = dataclasses.replace(bindings, settings=custom)
+    db.set_issue_classification(bindings.issue_key, "bug")
+    default_form = "## Repro\nr\n\n## Cause\nc\n\n## Fix\nf\n\n## Verification\nv\n\nFixes #42\n"
+    try:
+        tool = next(x for x in build(bindings) if x.name == "gh_open_pr")
+        with pytest.raises(RpcCommandError, match="'## 対応内容'"):
+            tool.execute({"title": "t", "body": default_form}, _ctx())
+        with pytest.raises(RpcCommandError, match="'## Test'"):
+            tool.execute({"title": "t", "body": "## 対応内容\nx\n\nFixes #42\n"}, _ctx())
     finally:
         _stop_loop(loop, t)
 

@@ -17,6 +17,11 @@ log = logging.getLogger(__name__)
 GITHUB_API = "https://api.github.com"
 ACCEPT = "application/vnd.github+json"
 API_VERSION = "2022-11-28"
+_REVIEW_THREADS_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved path line originalLine "
+    "comments(first:100){nodes{databaseId body author{login}}}}}}}}"
+)
 
 
 class GitHubError(RuntimeError):
@@ -131,6 +136,21 @@ class ReviewCommentInfo:
     path: str
     line: int | None
     created_at: str
+
+
+@dataclass(slots=True, frozen=True)
+class ReviewThreadInfo:
+    """A review thread on a PR: one inline comment and its replies."""
+
+    # The thread's first comment; replies are addressed to it.
+    id: int
+    path: str
+    line: int | None
+    resolved: bool
+    comment_ids: tuple[int, ...]
+    # The latest comment in the thread.
+    last_author: str
+    last_body: str
 
 
 @dataclass(slots=True, frozen=True)
@@ -649,6 +669,16 @@ class GitHubClient:
         data = await self.request(
             "POST",
             f"/repos/{repo}/issues/{number}/comments",
+            json={"body": body},
+        )
+        return _comment_from_payload(data)
+
+    async def reply_to_review_comment(self, repo: str, pr_number: int, comment_id: int, body: str) -> CommentInfo:
+        """Reply inside a review thread. `comment_id` must be the thread's first comment:
+        GitHub rejects a reply addressed to a reply."""
+        data = await self.request(
+            "POST",
+            f"/repos/{repo}/pulls/{pr_number}/comments/{comment_id}/replies",
             json={"body": body},
         )
         return _comment_from_payload(data)
