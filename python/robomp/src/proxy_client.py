@@ -111,11 +111,15 @@ class GitHubProxyClient:
         hmac_key: str | bytes,
         transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
         timeout: float = 30.0,
+        write_labels: bool = True,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._key = hmac_key.encode("utf-8") if isinstance(hmac_key, str) else hmac_key
         self._transport = transport
         self._timeout = httpx.Timeout(timeout, connect=10.0)
+        # Off for repositories with their own label scheme. Decided here, once, because the
+        # host tools write labels from several places and every one of them has to obey.
+        self._write_labels = write_labels
 
     def _async_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -347,7 +351,7 @@ class GitHubProxyClient:
         )
 
     async def add_issue_labels(self, repo: str, number: int, labels: list[str]) -> tuple[str, ...]:
-        if not labels:
+        if not labels or not self._write_labels:
             return ()
         data = await self._request(
             "POST",
@@ -357,7 +361,7 @@ class GitHubProxyClient:
         return tuple(str(lbl) for lbl in (data.get("labels") if isinstance(data, dict) else None) or [])
 
     async def remove_issue_label(self, repo: str, number: int, label: str) -> None:
-        if not label:
+        if not label or not self._write_labels:
             return
         await self._request(
             "POST",

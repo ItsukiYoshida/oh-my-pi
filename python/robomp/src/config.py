@@ -135,6 +135,10 @@ class Settings(BaseSettings):
     # Opt-in mode. When set, new issues start nothing; the bot works an issue only when a
     # maintainer adds this label to it.
     trigger_label_raw: str = Field("", alias="ROBOMP_TRIGGER_LABEL")
+    # The bot's own labels (classification, `triaged`, `needs-info`) follow this project's
+    # scheme. Turn them off on a repository that has a different one; the classification is
+    # still recorded locally.
+    issue_labels_enabled: bool = Field(True, alias="ROBOMP_ISSUE_LABELS_ENABLED")
 
     # Question auto-close. When the bot answers an issue classified as
     # `question`, the comment is suffixed with a 👎-to-keep-open prompt and a

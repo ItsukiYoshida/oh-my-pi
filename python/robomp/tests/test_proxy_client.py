@@ -910,3 +910,19 @@ async def test_release_read_payloads_deserialize() -> None:
     assert log_tail == "failure"
     assert tag_sha == "abc"
     assert release is not None and release.asset_names == ("omp.tar.gz",)
+
+
+async def test_label_writes_can_be_turned_off() -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(500)
+
+    client = GitHubProxyClient(
+        base_url="http://proxy", hmac_key=_HMAC, transport=httpx.MockTransport(handler), write_labels=False
+    )
+
+    assert await client.add_issue_labels("octo/widget", 1, ["bug", "triaged"]) == ()
+    assert await client.remove_issue_label("octo/widget", 1, "needs-info") is None
+    assert requests == []
