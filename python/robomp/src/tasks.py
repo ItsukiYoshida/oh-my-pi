@@ -903,6 +903,9 @@ async def handle_review(
         "line": comment.get("line"),
         "start_line": comment.get("start_line"),
         "original_line": comment.get("original_line"),
+        "threads": [
+            {"id": t.id, "path": t.path, "line": t.line, "author": t.last_author, "body": t.last_body} for t in waiting
+        ],
     }
     inputs = TaskInputs(
         settings=settings,

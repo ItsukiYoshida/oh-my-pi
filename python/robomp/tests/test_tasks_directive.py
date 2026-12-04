@@ -316,3 +316,118 @@ def test_unmapped_pr_is_ours_only_on_a_bot_branch(head_ref: str, ours: bool) -> 
     pr = SimpleNamespace(number=900, head_ref=head_ref, author="robomp-bot", head_repo="octo/widget")
     settings = SimpleNamespace(bot_login="robomp-bot")
     assert tasks._can_handle_pr_directly(settings=settings, repo_full="octo/widget", pr=pr) is ours
+
+
+def _thread(root: int, *, last_author: str, resolved: bool = False, replies: tuple[int, ...] = ()) -> ReviewThreadInfo:
+    return ReviewThreadInfo(
+        id=root,
+        path="src/a.py",
+        line=3,
+        resolved=resolved,
+        comment_ids=(root, *replies),
+        last_author=last_author,
+        last_body=f"latest in {root}",
+    )
+
+
+async def _handle_review(db, tmp_path, settings, monkeypatch, *, threads, comment_id: int) -> list[dict[str, object]]:
+    """Deliver one inline review comment on the bot's PR #7; return the turns it started."""
+    workspace = _workspace(tmp_path)
+    db.upsert_issue(
+        key="octo/widget#42",
+        repo="octo/widget",
+        number=42,
+        state="opened",
+        branch=workspace.branch,
+        session_dir=str(workspace.session_dir),
+        pr_number=7,
+    )
+    turns: list[dict[str, object]] = []
+
+    class FakeGitHub:
+        async def list_review_threads(self, repo: str, pr_number: int) -> list[ReviewThreadInfo]:
+            assert (repo, pr_number) == ("octo/widget", 7)
+            if isinstance(threads, Exception):
+                raise threads
+            return threads
+
+        async def get_repo(self, repo: str) -> RepoInfo:
+            return RepoInfo(full_name=repo, default_branch="main", clone_url="https://x/octo/widget.git", private=False)
+
+        async def get_issue(self, repo: str, number: int) -> IssueInfo:
+            return IssueInfo(
+                repo=repo, number=number, title="t", body="b", state="open",
+                author="alice", labels=(), is_pull_request=False,
+            )  # fmt: skip
+
+    async def fake_run_task(*, review_payload: dict[str, object], **_kwargs: object) -> None:
+        turns.append(review_payload)
+
+    monkeypatch.setattr(tasks, "run_task", fake_run_task)
+    await tasks.handle_review(
+        settings=settings,
+        db=db,
+        github=FakeGitHub(),
+        sandbox=SimpleNamespace(natives_cache=None, ensure_workspace=lambda **_kwargs: workspace),
+        git_transport=SimpleNamespace(),
+        payload={
+            "pull_request": {"number": 7},
+            "repository": {"full_name": "octo/widget"},
+            "comment": {"id": comment_id, "user": {"login": "reviewer"}, "body": "nit", "path": "src/a.py", "line": 3},
+        },
+        delivery_id="d-review",
+    )
+    return turns
+
+
+async def test_review_comment_starts_one_turn_carrying_every_waiting_thread(
+    db, tmp_path, settings, monkeypatch
+) -> None:
+    threads = [
+        _thread(10, last_author="reviewer"),
+        _thread(20, last_author="other-bot", replies=(21,)),
+        _thread(30, last_author="robomp-bot", replies=(31,)),  # answered
+        _thread(40, last_author="reviewer", resolved=True),
+    ]
+    turns = await _handle_review(db, tmp_path, settings, monkeypatch, threads=threads, comment_id=10)
+    assert len(turns) == 1
+    assert turns[0]["id"] == 10
+    assert [t["id"] for t in turns[0]["threads"]] == [10, 20]
+    assert turns[0]["threads"][1] == {
+        "id": 20, "path": "src/a.py", "line": 3, "author": "other-bot", "body": "latest in 20",
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "thread",
+    [
+        _thread(10, last_author="Robomp-Bot", replies=(11,)),  # the bot already replied
+        _thread(10, last_author="reviewer", resolved=True),
+    ],
+)
+async def test_review_comment_in_an_answered_or_resolved_thread_starts_nothing(
+    db, tmp_path, settings, monkeypatch, thread: ReviewThreadInfo
+) -> None:
+    # The other comments of the same review: their threads were handled by the first turn.
+    assert await _handle_review(db, tmp_path, settings, monkeypatch, threads=[thread], comment_id=10) == []
+
+
+async def test_review_comment_is_still_handled_when_threads_cannot_be_listed(
+    db, tmp_path, settings, monkeypatch
+) -> None:
+    turns = await _handle_review(
+        db, tmp_path, settings, monkeypatch, threads=GitHubError(502, "graphql down"), comment_id=10
+    )
+    assert [(t["id"], t["threads"]) for t in turns] == [(10, [])]
+
+
+async def test_empty_finalized_prompt_posts_no_acknowledgement() -> None:
+    posted: list[str] = []
+
+    async def post_comment(_repo: str, _number: int, body: str) -> None:
+        posted.append(body)
+
+    github = SimpleNamespace(post_comment=post_comment)
+    await tasks._acknowledge(github, "octo/widget", 1, "")
+    await tasks._acknowledge(github, "octo/widget", 1, "closed")
+    assert posted == ["closed"]

@@ -640,6 +640,40 @@ class GitHubClient:
             )
         return out
 
+    async def list_review_threads(self, repo: str, pr_number: int) -> list[ReviewThreadInfo]:
+        """List a PR's review threads. GraphQL, because REST neither groups comments into
+        threads nor says which threads are resolved. The first 100 threads and the first 100
+        comments of each are returned."""
+        owner, _, name = repo.partition("/")
+        data = await self.request(
+            "POST",
+            "/graphql",
+            json={"query": _REVIEW_THREADS_QUERY, "variables": {"owner": owner, "name": name, "number": pr_number}},
+        )
+        if not isinstance(data, Mapping) or data.get("errors"):
+            raise GitHubError(502, f"review threads query failed: {(data or {}).get('errors')!r}"[:300])
+        pr = ((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+        out: list[ReviewThreadInfo] = []
+        for node in (pr.get("reviewThreads") or {}).get("nodes") or []:
+            comments = [
+                c for c in (node.get("comments") or {}).get("nodes") or [] if isinstance(c.get("databaseId"), int)
+            ]
+            if not comments:
+                continue
+            line = node.get("line") if isinstance(node.get("line"), int) else node.get("originalLine")
+            out.append(
+                ReviewThreadInfo(
+                    id=comments[0]["databaseId"],
+                    path=str(node.get("path") or ""),
+                    line=line if isinstance(line, int) else None,
+                    resolved=bool(node.get("isResolved")),
+                    comment_ids=tuple(c["databaseId"] for c in comments),
+                    last_author=str((comments[-1].get("author") or {}).get("login") or ""),
+                    last_body=str(comments[-1].get("body") or ""),
+                )
+            )
+        return out
+
     async def list_pr_reviews(self, repo: str, pr_number: int) -> list[PullRequestReviewInfo]:
         """List top-level reviews on a PR. Empty-body reviews are skipped — they
         carry no novel text beyond what the inline comments + merge state convey."""
