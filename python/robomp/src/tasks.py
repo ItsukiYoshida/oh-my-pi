@@ -862,7 +862,7 @@ async def handle_review(
         if own is not None and own not in waiting:
             log.info(
                 "skip: review thread already answered or resolved",
-                extra={"repo": repo_full, "pr": pr_number, "thread": own.id},
+                extra={"repo": repo_full, "pr": pr_number, "review_thread": own.id},
             )
             return
     try:

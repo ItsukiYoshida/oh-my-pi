@@ -406,9 +406,11 @@ async def test_review_comment_starts_one_turn_carrying_every_waiting_thread(
     ],
 )
 async def test_review_comment_in_an_answered_or_resolved_thread_starts_nothing(
-    db, tmp_path, settings, monkeypatch, thread: ReviewThreadInfo
+    db, tmp_path, settings, monkeypatch, caplog, thread: ReviewThreadInfo
 ) -> None:
     # The other comments of the same review: their threads were handled by the first turn.
+    # At INFO, as the service runs: a log call that raises here fails the event into retries.
+    caplog.set_level("INFO", logger="robomp.tasks")
     assert await _handle_review(db, tmp_path, settings, monkeypatch, threads=[thread], comment_id=10) == []
 
 
