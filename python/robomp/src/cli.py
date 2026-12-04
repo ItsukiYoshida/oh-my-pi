@@ -49,7 +49,7 @@ def _require_proxy_mode(cfg: Settings) -> tuple[str, bytes]:
 
 def _build_github(cfg: Settings) -> GitHubProxyClient:
     base_url, key = _require_proxy_mode(cfg)
-    return GitHubProxyClient(base_url=base_url, hmac_key=key)
+    return GitHubProxyClient(base_url=base_url, hmac_key=key, write_labels=cfg.issue_labels_enabled)
 
 
 def _default_wait_timeout(cfg: Settings) -> float:
