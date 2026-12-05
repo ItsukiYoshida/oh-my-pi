@@ -35,6 +35,7 @@ description = "Post a comment on the inbound thread (PR for PR conversations/rev
 [gh_post_comment.parameters]
 body = "Markdown comment body."
 number = "Optional issue/PR override. Defaults to the inbound thread."
+in_reply_to = "Review comment id. Posts the reply inside that review thread on the pull request instead of the conversation; `number` is ignored."
 
 [gh_push_branch]
 description = "Push the workspace branch to origin. Pre-publish gate (when the repo defines them): `bun run fix` → amend any formatter diff into your HEAD commit → `bun check`. On `bun check` failure, fix the cause and retry. Pre-existing breakage on `main` against the same paths NOT caused by your diff → retry with `skip_checks=true` and document the bypass in the follow-up comment. Dirty-tree gate runs unconditionally. Commit messages carrying shell-literal `\\n` escapes are rewritten to real newlines before the push."

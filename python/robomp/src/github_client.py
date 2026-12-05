@@ -17,6 +17,11 @@ log = logging.getLogger(__name__)
 GITHUB_API = "https://api.github.com"
 ACCEPT = "application/vnd.github+json"
 API_VERSION = "2022-11-28"
+_REVIEW_THREADS_QUERY = (
+    "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+    "pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved path line originalLine "
+    "comments(first:100){nodes{databaseId body author{login}}}}}}}}"
+)
 
 
 class GitHubError(RuntimeError):
@@ -131,6 +136,21 @@ class ReviewCommentInfo:
     path: str
     line: int | None
     created_at: str
+
+
+@dataclass(slots=True, frozen=True)
+class ReviewThreadInfo:
+    """A review thread on a PR: one inline comment and its replies."""
+
+    # The thread's first comment; replies are addressed to it.
+    id: int
+    path: str
+    line: int | None
+    resolved: bool
+    comment_ids: tuple[int, ...]
+    # The latest comment in the thread.
+    last_author: str
+    last_body: str
 
 
 @dataclass(slots=True, frozen=True)
@@ -620,6 +640,40 @@ class GitHubClient:
             )
         return out
 
+    async def list_review_threads(self, repo: str, pr_number: int) -> list[ReviewThreadInfo]:
+        """List a PR's review threads. GraphQL, because REST neither groups comments into
+        threads nor says which threads are resolved. The first 100 threads and the first 100
+        comments of each are returned."""
+        owner, _, name = repo.partition("/")
+        data = await self.request(
+            "POST",
+            "/graphql",
+            json={"query": _REVIEW_THREADS_QUERY, "variables": {"owner": owner, "name": name, "number": pr_number}},
+        )
+        if not isinstance(data, Mapping) or data.get("errors"):
+            raise GitHubError(502, f"review threads query failed: {(data or {}).get('errors')!r}"[:300])
+        pr = ((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+        out: list[ReviewThreadInfo] = []
+        for node in (pr.get("reviewThreads") or {}).get("nodes") or []:
+            comments = [
+                c for c in (node.get("comments") or {}).get("nodes") or [] if isinstance(c.get("databaseId"), int)
+            ]
+            if not comments:
+                continue
+            line = node.get("line") if isinstance(node.get("line"), int) else node.get("originalLine")
+            out.append(
+                ReviewThreadInfo(
+                    id=comments[0]["databaseId"],
+                    path=str(node.get("path") or ""),
+                    line=line if isinstance(line, int) else None,
+                    resolved=bool(node.get("isResolved")),
+                    comment_ids=tuple(c["databaseId"] for c in comments),
+                    last_author=str((comments[-1].get("author") or {}).get("login") or ""),
+                    last_body=str(comments[-1].get("body") or ""),
+                )
+            )
+        return out
+
     async def list_pr_reviews(self, repo: str, pr_number: int) -> list[PullRequestReviewInfo]:
         """List top-level reviews on a PR. Empty-body reviews are skipped — they
         carry no novel text beyond what the inline comments + merge state convey."""
@@ -649,6 +703,16 @@ class GitHubClient:
         data = await self.request(
             "POST",
             f"/repos/{repo}/issues/{number}/comments",
+            json={"body": body},
+        )
+        return _comment_from_payload(data)
+
+    async def reply_to_review_comment(self, repo: str, pr_number: int, comment_id: int, body: str) -> CommentInfo:
+        """Reply inside a review thread. `comment_id` must be the thread's first comment:
+        GitHub rejects a reply addressed to a reply."""
+        data = await self.request(
+            "POST",
+            f"/repos/{repo}/pulls/{pr_number}/comments/{comment_id}/replies",
             json={"body": body},
         )
         return _comment_from_payload(data)

@@ -274,3 +274,35 @@ def test_release_todo_phases_end_in_retag() -> None:
     phases = persona.seed_phases("handle_release_ci")
     assert [phase["name"] for phase in phases] == ["Diagnose", "Fix", "Retag"]
     assert phases[-1]["tasks"][-1] == "Call release_retag and end the turn"
+
+
+def test_prompt_in_override_dir_replaces_bundled_one_and_others_stay(tmp_path, monkeypatch) -> None:
+    (tmp_path / "followup_review.md").write_text(
+        "reply to {{comment.id}} on #{{pr.number}}\n\n{{threads}}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("ROBOMP_PROMPTS_DIR", str(tmp_path))
+    persona._load.cache_clear()
+    try:
+        prompt = persona.followup_review(
+            repo=_Repo(),
+            workspace=_Workspace(),
+            pr_number=99,
+            comment_author="reviewer",
+            comment_body="nit",
+            comment_path="src/a.py",
+            comment_line_range=":L3",
+            comment_id=11,
+            threads=[
+                {"id": 10, "path": "src/a.py", "line": 3, "author": "reviewer", "body": "rename this"},
+                {"id": 20, "path": "src/b.py", "line": None, "author": "other", "body": "why?"},
+            ],
+        )
+        # A prompt with no override still comes from the package.
+        bundled = persona.resume_triage(repo=_Repo(), issue=_Issue(), workspace=_Workspace())
+    finally:
+        persona._load.cache_clear()
+
+    assert prompt.startswith("reply to 11 on #99")
+    assert "### Thread 10 — `src/a.py`:L3 — @reviewer\n\nrename this" in prompt
+    assert "### Thread 20 — `src/b.py` — @other\n\nwhy?" in prompt
+    assert "interrupted mid-task" in bundled

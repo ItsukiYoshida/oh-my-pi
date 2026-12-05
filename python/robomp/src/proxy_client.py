@@ -35,6 +35,7 @@ from robomp.github_client import (
     ReleaseInfo,
     RepoInfo,
     ReviewCommentInfo,
+    ReviewThreadInfo,
     WorkflowJobInfo,
     WorkflowRunInfo,
 )
@@ -282,6 +283,14 @@ class GitHubProxyClient:
         )
         return [_review_comment_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
 
+    async def list_review_threads(self, repo: str, pr_number: int) -> list[ReviewThreadInfo]:
+        data = await self._request(
+            "GET",
+            "/gh/v1/review_threads",
+            params={"repo": repo, "pr_number": pr_number},
+        )
+        return [_review_thread_from(item) for item in (data.get("items") if isinstance(data, dict) else None) or []]
+
     async def list_pr_reviews(self, repo: str, pr_number: int) -> list[PullRequestReviewInfo]:
         data = await self._request(
             "GET",
@@ -300,6 +309,14 @@ class GitHubProxyClient:
             "POST",
             "/gh/v1/post_comment",
             json_body={"repo": repo, "number": number, "body": body},
+        )
+        return _comment_from(data)
+
+    async def reply_to_review_comment(self, repo: str, pr_number: int, comment_id: int, body: str) -> CommentInfo:
+        data = await self._request(
+            "POST",
+            "/gh/v1/reply_to_review_comment",
+            json_body={"repo": repo, "pr_number": pr_number, "comment_id": comment_id, "body": body},
         )
         return _comment_from(data)
 
@@ -706,6 +723,21 @@ def _review_comment_from(data: Any) -> ReviewCommentInfo:
         path=str(data.get("path") or ""),
         line=line if isinstance(line, int) else None,
         created_at=str(data.get("created_at") or ""),
+    )
+
+
+def _review_thread_from(data: Any) -> ReviewThreadInfo:
+    if not isinstance(data, dict):
+        raise GitHubError(500, "proxy returned malformed review_thread payload")
+    line = data.get("line")
+    return ReviewThreadInfo(
+        id=int(data.get("id") or 0),
+        path=str(data.get("path") or ""),
+        line=line if isinstance(line, int) else None,
+        resolved=bool(data.get("resolved")),
+        comment_ids=tuple(int(i) for i in data.get("comment_ids") or ()),
+        last_author=str(data.get("last_author") or ""),
+        last_body=str(data.get("last_body") or ""),
     )
 
 

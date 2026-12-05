@@ -22,7 +22,7 @@ from typing import Any, NoReturn
 from omp_rpc import HostTool, HostToolContext, RpcCommandError, host_tool
 
 from robomp import persona
-from robomp.config import Settings
+from robomp.config import DEFAULT_PR_BODY_SECTIONS, Settings
 from robomp.db import Database, IssueState, issue_key
 from robomp.git_ops import GitCommandError, HeadDriftError
 from robomp.github_backend import GitHubBackend
@@ -692,6 +692,9 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
         target_number = bindings.default_comment_number
         if isinstance(args.get("number"), int):
             target_number = int(args["number"])
+        reply_to = args.get("in_reply_to")
+        if reply_to is not None:
+            return _reply_in_review_thread(bindings, args, comment_id=reply_to, body=body)
         # If this comment answers the originating question issue, append the
         # 👎-to-keep-open suffix so the auto-close scheduler has a reaction
         # surface to consult.
@@ -733,12 +736,42 @@ def _build_post_comment(bindings: ToolBindings) -> HostTool[Any, Any]:
                     "type": "integer",
                     "description": persona.host_tool_parameter_description("gh_post_comment", "number"),
                 },
+                "in_reply_to": {
+                    "type": "integer",
+                    "description": persona.host_tool_parameter_description("gh_post_comment", "in_reply_to"),
+                },
             },
             "required": ["body"],
             "additionalProperties": False,
         },
         execute=execute,
     )
+
+
+def _reply_in_review_thread(bindings: ToolBindings, args: Mapping[str, Any], *, comment_id: Any, body: str) -> str:
+    """Post `body` in the review thread `comment_id` belongs to, on this task's pull request."""
+    if not isinstance(comment_id, int) or isinstance(comment_id, bool) or comment_id <= 0:
+        _raise_command("gh_post_comment 'in_reply_to' must be a review comment id.")
+    row = bindings.db.get_issue(bindings.issue_key)
+    pr_number = row.pr_number if row is not None and row.pr_number is not None else None
+    if pr_number is None and bindings.inbound_is_pr:
+        pr_number = bindings.inbound_thread_number
+    if pr_number is None:
+        _raise_command("gh_post_comment 'in_reply_to' needs a pull request; none is recorded for this task.")
+    repo = bindings.repo.full_name
+    try:
+        threads = _run_coro(bindings.loop, bindings.github.list_review_threads(repo, pr_number))
+        thread = next((t for t in threads if comment_id in t.comment_ids), None)
+        if thread is None:
+            _raise_command(f"no review comment {comment_id} on PR #{pr_number}.")
+        # GitHub rejects a reply addressed to a reply, so answer the thread's first comment.
+        root = thread.id
+        comment = _run_coro(bindings.loop, bindings.github.reply_to_review_comment(repo, pr_number, root, body))
+    except GitHubError as exc:
+        _audit(bindings, "gh_post_comment", args, error=str(exc))
+        _raise_command(f"GitHub rejected review reply: {exc.status} {exc.message}")
+    _audit(bindings, "gh_post_comment", args, result={"comment_id": comment.id, "thread": root})
+    return f"reply posted in review thread {root}: id={comment.id}"
 
 
 def _repair_message_escapes(message: str) -> str | None:
@@ -1296,7 +1329,8 @@ def _build_open_pr(bindings: ToolBindings) -> HostTool[Any, Any]:
             _raise_command("gh_open_pr requires a non-empty 'title'.")
         if not isinstance(body, str) or not body.strip():
             _raise_command("gh_open_pr requires a non-empty 'body'.")
-        for required in ("## Repro", "## Cause", "## Fix", "## Verification"):
+        sections = bindings.settings.pr_body_sections if bindings.settings is not None else DEFAULT_PR_BODY_SECTIONS
+        for required in sections:
             if required not in body:
                 _raise_command(
                     f"PR body missing required section header {required!r}. "

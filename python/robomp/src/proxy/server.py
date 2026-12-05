@@ -627,6 +627,16 @@ def create_proxy_app(settings: Settings) -> FastAPI:
             return _gh_error_response(exc)
         return JSONResponse({"items": [_serialize(c) for c in items]})
 
+    @app.get("/gh/v1/review_threads")
+    async def list_review_threads(request: Request, repo: str, pr_number: int) -> JSONResponse:
+        await _authenticate(request)
+        github: GitHubClient = request.app.state.github
+        try:
+            items = await github.list_review_threads(repo, pr_number)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse({"items": [_serialize(t) for t in items]})
+
     @app.get("/gh/v1/pr_reviews")
     async def list_pr_reviews(request: Request, repo: str, pr_number: int) -> JSONResponse:
         await _authenticate(request)
@@ -657,6 +667,20 @@ def create_proxy_app(settings: Settings) -> FastAPI:
         github: GitHubClient = request.app.state.github
         try:
             info = await github.post_comment(repo, number, body)
+        except GitHubError as exc:
+            return _gh_error_response(exc)
+        return JSONResponse(_serialize(info))
+
+    @app.post("/gh/v1/reply_to_review_comment")
+    async def reply_to_review_comment(request: Request) -> JSONResponse:
+        data = await _json_body(request)
+        repo = _require_str(data.get("repo"), "repo")
+        pr_number = _require_int(data.get("pr_number"), "pr_number")
+        comment_id = _require_int(data.get("comment_id"), "comment_id")
+        body = _require_str(data.get("body"), "body")
+        github: GitHubClient = request.app.state.github
+        try:
+            info = await github.reply_to_review_comment(repo, pr_number, comment_id, body)
         except GitHubError as exc:
             return _gh_error_response(exc)
         return JSONResponse(_serialize(info))

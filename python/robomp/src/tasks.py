@@ -18,6 +18,7 @@ from robomp.github_client import (
     IssueInfo,
     PullRequestInfo,
     RepoInfo,
+    ReviewThreadInfo,
     parse_issue_payload,
 )
 from robomp.sandbox import GitTransport, SandboxManager
@@ -711,14 +712,7 @@ async def handle_comment(
     if existing.state in ("merged", "closed", "abandoned"):
         if directive is None:
             log.info("skip: comment on finalized issue", extra={"key": key, "state": existing.state})
-            try:
-                await github.post_comment(
-                    repo.full_name,
-                    issue.number,
-                    persona.finalized_issue_comment(),
-                )
-            except GitHubError as exc:
-                log.warning("ack comment failed", extra={"err": str(exc)})
+            await _acknowledge(github, repo.full_name, issue.number, persona.finalized_issue_comment())
             return
         # Maintainer reopen: tear down stale workspace, reset state, branch
         # afresh from default. The old branch may have been merged/deleted.
@@ -790,6 +784,32 @@ async def handle_comment(
     await run_task(task_kind="handle_comment", inputs=inputs, comment=comment, directive=directive)
 
 
+async def _acknowledge(github: GitHubBackend, repo: str, number: int, text: str) -> None:
+    """Tell a commenter on a finished thread that nothing will happen. A deployment that
+    overrides the prompt with an empty file posts nothing."""
+    if not text:
+        return
+    try:
+        await github.post_comment(repo, number, text)
+    except GitHubError as exc:
+        log.warning("ack comment failed", extra={"err": str(exc)})
+
+
+async def _review_threads(
+    github: GitHubBackend, repo: str, pr_number: int, bot_login: str
+) -> tuple[list[ReviewThreadInfo], list[ReviewThreadInfo]] | None:
+    """Every review thread on the PR, and those still waiting for the bot: unresolved, with
+    the last word someone else's. None when GitHub cannot be asked; the caller then handles
+    the one comment it was woken for, as it always has."""
+    try:
+        threads = await github.list_review_threads(repo, pr_number)
+    except GitHubError as exc:
+        log.warning("review thread fetch failed", extra={"repo": repo, "pr": pr_number, "err": str(exc)})
+        return None
+    bot = bot_login.lower()
+    return threads, [t for t in threads if not t.resolved and t.last_author.lower() != bot]
+
+
 async def handle_review(
     *,
     settings: Settings,
@@ -829,6 +849,22 @@ async def handle_review(
             return
         issue_number = issue_row.number
         existing_branch = issue_row.branch
+    # A review arrives as one event per inline comment. The first of them is given every
+    # waiting thread, so the rest find theirs answered and must not start another turn,
+    # push and reply for work already done.
+    comment = payload.get("comment") or {}
+    comment_id = comment.get("id")
+    listed = await _review_threads(github, repo_full, pr_number, settings.bot_login)
+    waiting: list[ReviewThreadInfo] = []
+    if listed is not None:
+        threads, waiting = listed
+        own = next((t for t in threads if comment_id in t.comment_ids), None)
+        if own is not None and own not in waiting:
+            log.info(
+                "skip: review thread already answered or resolved",
+                extra={"repo": repo_full, "pr": pr_number, "review_thread": own.id},
+            )
+            return
     try:
         repo = await github.get_repo(repo_full)
         issue = await github.get_issue(repo_full, issue_number)
@@ -858,15 +894,18 @@ async def handle_review(
             session_dir=str(workspace.session_dir),
             pr_number=pr_number,
         )
-    comment = payload.get("comment") or {}
     user = comment.get("user") or {}
     review_payload = {
+        "id": comment_id if isinstance(comment_id, int) else None,
         "author": str(user.get("login") or ""),
         "body": str(comment.get("body") or ""),
         "path": str(comment.get("path") or ""),
         "line": comment.get("line"),
         "start_line": comment.get("start_line"),
         "original_line": comment.get("original_line"),
+        "threads": [
+            {"id": t.id, "path": t.path, "line": t.line, "author": t.last_author, "body": t.last_body} for t in waiting
+        ],
     }
     inputs = TaskInputs(
         settings=settings,
@@ -931,14 +970,7 @@ async def handle_pr_conversation(
         if directive is None:
             log.info("skip: pr-conversation on finalized issue", extra={"key": issue_row.key, "state": issue_row.state})
             # Still acknowledge so the reporter knows the bot saw it.
-            try:
-                await github.post_comment(
-                    repo_full,
-                    pr_number,
-                    persona.finalized_pr_comment(),
-                )
-            except GitHubError as exc:
-                log.warning("ack comment failed", extra={"err": str(exc)})
+            await _acknowledge(github, repo_full, pr_number, persona.finalized_pr_comment())
             return
         # Maintainer reopen on a finalized PR: tear down stale workspace and
         # branch afresh on the originating issue. The agent will open a new
