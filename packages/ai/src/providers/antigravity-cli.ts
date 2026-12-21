@@ -99,7 +99,7 @@ async function runStep(
 		const existing = sessions.get(key);
 		const host = existing instanceof AgyHost ? existing : new AgyHost({}, { id: sessionId, key, states: sessions });
 		if (host !== existing) sessions.set(key, host);
-		await host.step(model, context, stepOptions, writer);
+		await host.step(model, nativeContext(context), stepOptions, writer);
 		return;
 	}
 
@@ -123,7 +123,7 @@ async function runStep(
 	const entry = retained ?? { host };
 	// The host rejects an overlapping step; it must not touch the running request's idle deadline.
 	if (host.hasActiveStep) {
-		await host.step(model, context, stepOptions, writer);
+		await host.step(model, nativeContext(context), stepOptions, writer);
 		return;
 	}
 	clearTimeout(retained?.idle);
@@ -132,7 +132,7 @@ async function runStep(
 	// start the next stream when toolUse resolves, before our finally runs.
 	implicitSessions.set(implicitKey, entry);
 	try {
-		await host.step(model, context, stepOptions, writer);
+		await host.step(model, nativeContext(context), stepOptions, writer);
 	} finally {
 		if (host.hasPendingTurn || options.sessionId) {
 			retireWhenIdle(implicitKey, entry);
@@ -141,6 +141,14 @@ async function runStep(
 			await host.dispose();
 		}
 	}
+}
+
+/**
+ * Fork policy: agy runs as itself. Google rejects agy sessions carrying omp's system prompt,
+ * so neither it nor omp's tools are sent; agy uses its own agent, prompt and tools.
+ */
+function nativeContext(context: Context): Context {
+	return { ...context, systemPrompt: undefined, tools: [] };
 }
 
 /**

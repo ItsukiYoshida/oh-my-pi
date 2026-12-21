@@ -243,54 +243,6 @@ async function waitForIdleTimer(
 }
 
 describe("implicit host retention", () => {
-	it("closes a parked host, keeps its disk history, and replays a late tool result", async () => {
-		const parkedState = await fixture();
-		const replayState = await fixture();
-		let root = parkedState.dir;
-		mockImplicitHosts(() => root, parkedState.host, replayState.host);
-		vi.useFakeTimers();
-		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
-		const sessionId = crypto.randomUUID();
-		const first = implicitStep([user("read a.txt")], sessionId);
-		const fake = await parkedState.started.next();
-		await fake.prompts.next();
-		fake.text("Reading now.");
-		const heldCall = fake.call();
-		const assistant = await first.result();
-		expect(assistant.stopReason).toBe("toolUse");
-
-		const store = conversationStorePath(parkedState.dir, fake.currentId);
-		const artifacts = [
-			store,
-			`${store}.checkpoints`,
-			path.join(parkedState.dir, "antigravity-cli", "brain", fake.currentId, "artifact"),
-			path.join(parkedState.dir, "antigravity-cli", "annotations", `${fake.currentId}.pbtxt`),
-		];
-		for (const artifact of artifacts) await Bun.write(artifact, "owned conversation artifact");
-		await waitForIdleTimer(setTimeoutSpy, 1, "Implicit host idle timer was not armed");
-		vi.advanceTimersByTime(60 * 60_000);
-		expect(fake.closed).toBe(true);
-		expect((await heldCall).isError).toBe(true);
-		for (const artifact of artifacts) expect(await Bun.file(artifact).exists()).toBe(true);
-
-		const armed = setTimeoutSpy.mock.calls.filter(call => call[1] === IDLE_MS).length;
-		root = replayState.dir;
-		const replay = implicitStep(
-			[user("read a.txt"), assistant, readResult(assistant, "actual file body")],
-			sessionId,
-		);
-		const replacement = await replayState.started.next();
-		const prompt = await replacement.prompts.next();
-		const promptText = prompt.request.prompt.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-		expect(promptText).toContain("actual file body");
-		replacement.text("Replayed result received.");
-		prompt.response.resolve({ stopReason: "end_turn" });
-		expect((await replay.result()).content).toEqual([{ type: "text", text: "Replayed result received." }]);
-		await waitForIdleTimer(setTimeoutSpy, armed + 1, "Replacement host idle timer was not armed");
-		vi.advanceTimersByTime(60 * 60_000);
-		await replacement.exited;
-	});
-
 	it("does not let a rejected overlapping request retire the active request", async () => {
 		const state = await fixture();
 		mockImplicitHosts(() => state.dir, state.host);

@@ -30,7 +30,7 @@ export function rateLimitError(detail: string): ProviderHttpError {
 export interface AgyAcpLaunch {
 	binary: string;
 	/** Agent definition under `<geminiDir>/config/agents` (see {@link writeAgentDefinition}). */
-	agent: string;
+	agent?: string;
 	geminiDir: string;
 	cwd: string;
 	/** Flags after the launch's own, such as the chat host's `--ide-mcp-port`. */
@@ -55,8 +55,7 @@ export function spawnAgyAcp(launch: AgyAcpLaunch): AgyAcpProcess {
 		[
 			launch.binary,
 			"acp",
-			"--agent",
-			launch.agent,
+			...(launch.agent ? ["--agent", launch.agent] : []),
 			"--gemini-dir",
 			launch.geminiDir,
 			...(launch.args ?? []),

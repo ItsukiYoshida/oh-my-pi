@@ -1160,6 +1160,10 @@ function addUsage(total: AgyUsage, usage: AgyUsage): AgyUsage {
 async function startTransport(options: AgyTransportOptions): Promise<AgyTransport> {
 	const binary = await resolveAgyBinary();
 	options.signal.throwIfAborted();
+	if (options.tools.length === 0) {
+		// No host tools: agy's own default agent, prompt and tools; no bridge agent or MCP port.
+		return spawnAgyAcp({ binary, geminiDir: options.geminiDir, cwd: options.cwd, onUpdate: options.onUpdate });
+	}
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
 	await writeAgentDefinition(options.geminiDir, AGENT_NAME, agentDefinition);
 	options.signal.throwIfAborted();
@@ -1189,8 +1193,8 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	};
 }
 
-function systemMeta(system: string): Record<string, unknown> {
-	return { antigravity: { systemPrompt: { append: system } } };
+function systemMeta(system: string): Record<string, unknown> | undefined {
+	return system ? { antigravity: { systemPrompt: { append: system } } } : undefined;
 }
 
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
