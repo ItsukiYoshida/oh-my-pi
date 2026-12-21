@@ -144,11 +144,19 @@ async function runStep(
 }
 
 /**
+ * omp tools agy has no native equivalent for: `yield` returns schema-bound subagent results,
+ * `read` resolves omp's internal URLs (local://, agent://, skill://, history://), `lsp` is code
+ * intelligence, `task`/`wait` spawn and await nested subagents. agy's own file/shell tools stay;
+ * omp's `write`/`bash` would duplicate them, so `agent://` messages and background jobs stay out.
+ */
+const BRIDGED_TOOLS: Record<string, true> = { yield: true, read: true, lsp: true, task: true, wait: true };
+
+/**
  * Fork policy: agy runs as itself. Google rejects agy sessions carrying omp's system prompt,
- * so neither it nor omp's tools are sent; agy uses its own agent, prompt and tools.
+ * so it is never sent; agy keeps its own prompt and tools, plus only {@link BRIDGED_TOOLS}.
  */
 function nativeContext(context: Context): Context {
-	return { ...context, systemPrompt: undefined, tools: [] };
+	return { ...context, systemPrompt: undefined, tools: context.tools?.filter(tool => BRIDGED_TOOLS[tool.name]) };
 }
 
 /**

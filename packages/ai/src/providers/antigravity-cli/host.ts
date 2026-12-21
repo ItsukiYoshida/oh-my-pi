@@ -25,15 +25,7 @@ import type {
 } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
-import {
-	type AgyAcpProcess,
-	FINAL_NOTICE,
-	quotaNotice,
-	rateLimitError,
-	spawnAgyAcp,
-	writeAgentDefinition,
-} from "./acp";
-import agentDefinition from "./agent.md" with { type: "text" };
+import { type AgyAcpProcess, FINAL_NOTICE, quotaNotice, rateLimitError, spawnAgyAcp } from "./acp";
 import { resolveAgyBinary } from "./binary";
 import {
 	appendLedger,
@@ -58,7 +50,6 @@ import {
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
 
-const AGENT_NAME = "bridge";
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
@@ -1161,18 +1152,15 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	const binary = await resolveAgyBinary();
 	options.signal.throwIfAborted();
 	if (options.tools.length === 0) {
-		// No host tools: agy's own default agent, prompt and tools; no bridge agent or MCP port.
 		return spawnAgyAcp({ binary, geminiDir: options.geminiDir, cwd: options.cwd, onUpdate: options.onUpdate });
 	}
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
-	await writeAgentDefinition(options.geminiDir, AGENT_NAME, agentDefinition);
-	options.signal.throwIfAborted();
 	let agy: AgyAcpProcess | undefined;
 	const bridge = new McpBridge(options.tools, options.onCall, () => agy?.close());
 	try {
+		// agy's default agent keeps its own prompt and tools; the bridge only adds host tools beside them.
 		agy = spawnAgyAcp({
 			binary,
-			agent: AGENT_NAME,
 			geminiDir: options.geminiDir,
 			cwd: options.cwd,
 			args: ["--ide-mcp-port", String(bridge.port)],
