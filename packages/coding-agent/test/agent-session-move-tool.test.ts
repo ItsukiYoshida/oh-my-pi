@@ -35,7 +35,6 @@ describe("agent-initiated session move", () => {
 				cwd: source,
 				agentDir: path.join(root, "agent"),
 				overrides: {
-					"async.enabled": false,
 					"compaction.enabled": false,
 					"advisor.enabled": false,
 				},

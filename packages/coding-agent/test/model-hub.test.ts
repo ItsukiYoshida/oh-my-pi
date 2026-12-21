@@ -508,9 +508,9 @@ describe("ModelHub", () => {
 			const { hub } = createHub([PROV_A, search, makeModel("local", "falcon-h1-90m")], {
 				settings: { modelRoles: { web: "web/duckduckgo" } },
 			});
-			expectText(screen(hub), ["duckduckgo"]); // Roles view: the web role still names its runner
-			press(hub, DOWN); // All models
-			expectText(screen(hub), ["All available models"], ["duckduckgo", "falcon-h1-90m", "Web ·", "Local ·"]);
+			expectText(screen(hub), ["All models 1"], ["duckduckgo", "falcon-h1-90m", "Web ·", "Local ·"]);
+			press(hub, UP); // Roles: the web role still names its runner
+			expectText(rowWith(hub, "WEB"), ["duckduckgo"]);
 		});
 
 		test("keeps focus on a surviving provider when the focused entry vanishes on refresh", async () => {

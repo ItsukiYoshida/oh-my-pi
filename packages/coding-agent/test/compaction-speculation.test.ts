@@ -289,7 +289,9 @@ describe("async speculative compaction", () => {
 		appendRead("read-old", "old output ".repeat(30_000));
 		sessionManager.appendMessage(userMessage("recent context ".repeat(10_000)));
 		maintenance = createAdaptive({ methodOrder: ["soft", "shake"] });
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("Unnecessary provider call"));
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockRejectedValue(new Error("Unnecessary provider call"));
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		expect(maintenance.speculationState).toBe("idle");
 		expect(defer(THRESHOLD)).toBe(false);
