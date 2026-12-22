@@ -12,8 +12,10 @@ const MODEL = "plamo-3-translate";
 const JAPANESE = /[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/u;
 const JAPANESE_CHARS = /[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/gu;
 const LATIN_CHARS = /\p{sc=Latin}/gu;
+/** A code span closes with a backtick run as long as the one that opened it, so `` `a` b `` is one span. */
+const INLINE_CODE = /(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g;
 /** Inline code and URLs: identifiers in a Japanese sentence must not make it count as English. */
-const NOT_PROSE = /`[^`]*`|https?:\/\/\S+/g;
+const NOT_PROSE = new RegExp(`${INLINE_CODE.source}|https?:\\/\\/\\S+`, "g");
 const REQUEST_TIMEOUT_MS = 60_000;
 /** After a failed request, replies draw untranslated this long instead of each frame retrying a dead server. */
 const RETRY_AFTER_MS = 30_000;
@@ -32,7 +34,6 @@ export interface MarkdownBlock {
 	prose: boolean;
 }
 
-const INLINE_CODE = /`[^`\n]+`/g;
 const CODE_PLACEHOLDER = /`C(\d+)`/g;
 
 /**

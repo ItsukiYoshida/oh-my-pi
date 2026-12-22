@@ -103,6 +103,13 @@ test("only the explanation is translated: command lines below it and inline code
 	expect(requests.map(request => request.messages[0]?.content).sort()).toEqual(["`C0` も", "`C0` を説明して"]);
 });
 
+test("a code span fenced by several backticks is protected whole, inner backticks included", async () => {
+	const { runner } = await load();
+	const result = await runner.emitInput("説明して `` `集計` 日本語 `` を", undefined, "interactive");
+	expect(result.text).toBe("[en] 説明して `` `集計` 日本語 `` を");
+	expect(requests.map(request => request.messages[0]?.content)).toEqual(["説明して `C0` を"]);
+});
+
 test("a block whose inline code does not survive translation is sent as written", async () => {
 	dropsCode = true;
 	const { runner } = await load();
