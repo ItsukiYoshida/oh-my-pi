@@ -196,11 +196,12 @@ export function renderAssistantText(
 	contentIndex: number,
 	text: string,
 	streaming: boolean,
+	kind: "text" | "thinking" = "text",
 ): string {
 	let out = text;
 	for (const renderer of renderers) {
 		try {
-			const rendered = renderer({ message, contentIndex, text: out, streaming });
+			const rendered = renderer({ message, contentIndex, kind, text: out, streaming });
 			if (typeof rendered === "string") out = rendered;
 		} catch (error) {
 			if (failedTextRenderers.has(renderer)) continue;
@@ -475,9 +476,20 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const finishThinking = () => {
 			if (!run) return;
 			// Keep the first key (and any fold choice) as the provider opens more reasoning items.
-			const { first, last, text, took, start, tokens, extensions } = run;
-			run = undefined;
+			const { first, last, took, start, tokens, extensions } = run;
 			const streaming = live && last === tailIndex;
+			const text =
+				textRenderers.length > 0
+					? renderAssistantText(
+							textRenderers,
+							(view ??= structuredClone(current.raw)),
+							offset + first,
+							run.text,
+							streaming,
+							"thinking",
+						)
+					: run.text;
+			run = undefined;
 			const thinkingLive = last === liveThought;
 			const shown = providerTextView(text, obfuscator, streaming, wireRefs);
 			out.set(`k${first}`, {

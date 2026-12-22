@@ -2,24 +2,24 @@ import type { ExtensionAPI, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent
 
 /**
  * Japanese in, English to the model, Japanese on screen: prompts are translated to English before
- * dispatch, and assistant replies are drawn in Japanese while the session keeps the English text.
- * Replies are only translated while the `extensionRenderers.assistantText` setting is on.
- * Thinking keeps its English text, with the Japanese drawn under each shown block.
+ * dispatch, and assistant replies and shown thinking are drawn in Japanese while the session keeps
+ * the English text. They are only translated while the `extensionRenderers.assistantText` setting is on.
  *
  * Talks to an OpenAI-compatible server running PLaMo 3 Translate (Built with PLaMo):
  *   vllm serve pfnet/plamo-3-translate-31b-NVFP4 --trust-remote-code --served-model-name plamo-3-translate
  */
 const MODEL = "plamo-3-translate";
 const JAPANESE = /[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/u;
-const LETTER = /\p{L}/u;
+const JAPANESE_CHARS = /[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/gu;
+const LATIN_CHARS = /\p{sc=Latin}/gu;
+/** Inline code and URLs: identifiers in a Japanese sentence must not make it count as English. */
+const NOT_PROSE = /`[^`]*`|https?:\/\/\S+/g;
 const REQUEST_TIMEOUT_MS = 60_000;
 /** After a failed request, replies draw untranslated this long instead of each frame retrying a dead server. */
 const RETRY_AFTER_MS = 30_000;
 /** Matches vLLM's `--max-num-seqs` in the model card; more would only wait in its queue and time out. */
 const MAX_DISPLAY_REQUESTS = 4;
 const CACHE_LIMIT = 5000;
-/** A thinking block's last paragraph is translated once it has stopped growing for this long. */
-const THINKING_SETTLE_MS = 1000;
 
 type Lang = "ja" | "en";
 
@@ -47,7 +47,10 @@ export function splitMarkdown(text: string): MarkdownBlock[] {
 
 function needsTranslation(block: MarkdownBlock, target: Lang): boolean {
 	if (!block.prose) return false;
-	return target === "en" ? JAPANESE.test(block.text) : LETTER.test(block.text) && !JAPANESE.test(block.text);
+	if (target === "en") return JAPANESE.test(block.text);
+	// An English paragraph quoting some Japanese still needs translating; a Japanese one naming English terms does not.
+	const prose = block.text.replace(NOT_PROSE, "");
+	return (prose.match(LATIN_CHARS)?.length ?? 0) > (prose.match(JAPANESE_CHARS)?.length ?? 0);
 }
 
 async function translate(text: string, target: Lang): Promise<string> {
@@ -98,8 +101,8 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 	});
 
 	const cache = new Map<string, string>();
-	/** Block text being translated => how to redraw each reply or thinking block showing it, by its key. */
-	const waiting = new Map<string, Map<number | string, () => void>>();
+	/** Block text being translated => timestamps of the replies drawing it. */
+	const waiting = new Map<string, Set<number>>();
 	const queue: (() => void)[] = [];
 	let running = 0;
 	let retryAt = 0;
@@ -122,68 +125,33 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 			const next = queue.shift();
 			if (next) next();
 			else running--;
-			const redraws = waiting.get(text) ?? [];
+			const replies = waiting.get(text) ?? [];
 			waiting.delete(text);
 			const pending = [...waiting.values()];
 			// Redraw a reply once, when its last block lands: redrawing one already in scrollback rebuilds the scrollback.
-			for (const [key, redraw] of redraws) if (!pending.some(keys => keys.has(key))) redraw();
+			for (const reply of replies) if (!pending.some(set => set.has(reply))) ui?.rerenderMessage(reply);
 		}
-	}
-
-	/** The block in Japanese, or `undefined` after starting its translation; `redraw` runs when it lands. */
-	function japanese(text: string, key: number | string, redraw: () => void): string | undefined {
-		const translated = cache.get(text);
-		if (translated !== undefined) return translated;
-		const redraws = waiting.get(text);
-		if (redraws) redraws.set(key, redraw);
-		else if (Date.now() >= retryAt) {
-			waiting.set(text, new Map([[key, redraw]]));
-			void translateForDisplay(text);
-		}
-		return undefined;
 	}
 
 	// ponytail: blocks are translated without their neighbours so finished paragraphs can be cached mid-stream;
 	// pass the preceding blocks as history if terminology drifts between paragraphs.
+	// Thinking blocks come through here too (`kind: "thinking"`) and are translated the same way.
 	pi.registerAssistantTextRenderer(({ message, text, streaming }) => {
 		const blocks = splitMarkdown(text);
 		return blocks
 			.map((block, index) => {
 				// The last block of a streaming reply may still grow.
 				if (!needsTranslation(block, "ja") || (streaming && index === blocks.length - 1)) return block.text;
-				const { timestamp } = message;
-				return japanese(block.text, timestamp, () => ui?.rerenderMessage(timestamp)) ?? block.text;
+				const translated = cache.get(block.text);
+				if (translated !== undefined) return translated;
+				const replies = waiting.get(block.text);
+				if (replies) replies.add(message.timestamp);
+				else if (Date.now() >= retryAt) {
+					waiting.set(block.text, new Set([message.timestamp]));
+					void translateForDisplay(block.text);
+				}
+				return block.text;
 			})
 			.join("\n");
-	});
-
-	/** Thinking block => its last paragraph, waiting to see whether it grows. */
-	const settling = new Map<string, { text: string; timer: NodeJS.Timeout }>();
-
-	pi.registerAssistantThinkingRenderer(({ contentIndex, thinkingIndex, text, requestRender }, theme) => {
-		const key = `thinking:${contentIndex}:${thinkingIndex}`;
-		const blocks = splitMarkdown(text).filter(block => needsTranslation(block, "ja"));
-		const translated = blocks.flatMap((block, index) => {
-			// The renderer is not told when thinking ends, so the last paragraph waits until it stops growing.
-			if (index === blocks.length - 1 && !cache.has(block.text)) {
-				const tail = settling.get(key);
-				if (tail?.text === block.text) return [];
-				clearTimeout(tail?.timer);
-				const timer = setTimeout(() => {
-					settling.delete(key);
-					japanese(block.text, key, requestRender);
-				}, THINKING_SETTLE_MS);
-				settling.set(key, { text: block.text, timer });
-				return [];
-			}
-			return japanese(block.text, key, requestRender) ?? [];
-		});
-		if (translated.length === 0) return undefined;
-		return {
-			render: width =>
-				Bun.wrapAnsi(translated.join("\n\n"), width, { hard: true })
-					.split("\n")
-					.map(line => theme.fg("dim", line)),
-		};
 	});
 }

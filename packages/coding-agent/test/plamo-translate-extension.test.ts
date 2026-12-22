@@ -4,7 +4,6 @@ import plamoTranslate, { splitMarkdown } from "../examples/extensions/plamo-tran
 import type { ModelRegistry } from "../src/config/model-registry";
 import { ExtensionRuntime, loadExtensionFromFactory } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
-import type { ExtensionRows, ExtensionTheme } from "../src/extensibility/extensions/render-types";
 import type { ExtensionUIContext } from "../src/extensibility/extensions/types";
 import { SessionManager } from "../src/session/session-manager";
 import { EventBus } from "../src/utils/event-bus";
@@ -61,19 +60,8 @@ async function load() {
 	const render = extension.assistantTextRenderers[0];
 	if (!render) throw new Error("Missing assistant text renderer");
 	const draw = (text: string, streaming = false) =>
-		render({ message: { timestamp: 7 } as AssistantMessage, contentIndex: 0, text, streaming }) ?? text;
-	const renderThinking = extension.assistantThinkingRenderers[0];
-	if (!renderThinking) throw new Error("Missing assistant thinking renderer");
-	const theme = { fg: (_color: string, line: string) => line } as ExtensionTheme;
-	/** The rows drawn under a thinking block, and a promise for its next redraw request. */
-	const think = (text: string) => {
-		const { promise, resolve: requestRender } = Promise.withResolvers<void>();
-		const rows = renderThinking({ contentIndex: 0, thinkingIndex: 0, text, requestRender }, theme) as
-			| ExtensionRows
-			| undefined;
-		return { rows: rows?.render(80), redraw: promise };
-	};
-	return { runner, notify, rerenderMessage, redrawn, draw, think };
+		render({ message: { timestamp: 7 } as AssistantMessage, contentIndex: 0, kind: "text", text, streaming }) ?? text;
+	return { runner, notify, rerenderMessage, redrawn, draw };
 }
 
 test("splitting markdown keeps every byte and never marks fenced code as prose", () => {
@@ -125,32 +113,21 @@ test("a reply is drawn in Japanese once translated, redrawn once, with code and 
 	expect(requests.map(request => request.messages[0]?.content).sort()).toEqual(["All green.", "Fixed the build."]);
 });
 
+test("an English paragraph quoting Japanese is translated; a Japanese one naming identifiers is not", async () => {
+	const { draw, redrawn } = await load();
+	const english = "That arrived exactly as typed: これは何ご？ It skipped translation.";
+	const japanese = "`registerAssistantTextRenderer` と https://example.com/docs を使います。";
+	draw(`${english}\n\n${japanese}`);
+	await redrawn;
+	expect(draw(`${english}\n\n${japanese}`)).toBe(`[ja] ${english}\n\n${japanese}`);
+});
+
 test("the paragraph still being streamed is not translated", async () => {
 	const { draw, redrawn } = await load();
 	expect(draw("Done with step one.\n\nNow work", true)).toBe("Done with step one.\n\nNow work");
 	await redrawn;
 	expect(draw("Done with step one.\n\nNow working on", true)).toBe("[ja] Done with step one.\n\nNow working on");
 	expect(requests.map(request => request.messages[0]?.content)).toEqual(["Done with step one."]);
-});
-
-test("thinking gets its Japanese underneath, the last paragraph once it has stopped growing", async () => {
-	const { think } = await load();
-	const first = think("Check the lockfile first.\n\nThen run the");
-	expect(first.rows).toBeUndefined();
-	await first.redraw;
-	const grown = think("Check the lockfile first.\n\nThen run the build.");
-	expect(grown.rows).toEqual(["[ja] Check the lockfile first."]);
-	await grown.redraw;
-	expect(think("Check the lockfile first.\n\nThen run the build.").rows).toEqual([
-		"[ja] Check the lockfile first.",
-		"",
-		"[ja] Then run the build.",
-	]);
-	// The half-written paragraph was never sent.
-	expect(requests.map(request => request.messages[0]?.content)).toEqual([
-		"Check the lockfile first.",
-		"Then run the build.",
-	]);
 });
 
 test("a failed translation leaves the reply as written without retrying on every frame", async () => {
