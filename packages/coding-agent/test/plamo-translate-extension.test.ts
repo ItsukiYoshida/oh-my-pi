@@ -17,18 +17,22 @@ interface TranslateRequest {
 let server: Bun.Server<undefined>;
 let requests: TranslateRequest[];
 let status: number;
+/** Makes the stand-in translator lose inline code, as the model sometimes does. */
+let dropsCode: boolean;
 const previousUrl = process.env.PLAMO_TRANSLATE_URL;
 
 beforeEach(() => {
 	requests = [];
 	status = 200;
+	dropsCode = false;
 	// Stands in for PLaMo: "translates" by tagging the text with the target language.
 	server = Bun.serve({
 		port: 0,
 		async fetch(request) {
 			const body = (await request.json()) as TranslateRequest;
 			requests.push(body);
-			const content = `[${body.chat_template_kwargs.target_lang}] ${body.messages[0]?.content}`;
+			const text = body.messages[0]?.content ?? "";
+			const content = `[${body.chat_template_kwargs.target_lang}] ${dropsCode ? text.replaceAll("`", "") : text}`;
 			return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] }, { status });
 		},
 	});
@@ -77,6 +81,7 @@ test("splitting markdown keeps every byte and never marks fenced code as prose",
 		const blocks = splitMarkdown(sample);
 		expect(blocks.map(block => block.text).join("\n")).toBe(sample);
 		for (const block of blocks.filter(block => block.prose)) expect(block.text).not.toMatch(/```|~~~|echo|const/);
+		for (const block of blocks.filter(block => block.prose)) expect(block.text).not.toMatch(/^[/!$]/m);
 	}
 });
 
@@ -87,9 +92,27 @@ test("a Japanese prompt reaches the model in English with its code block untouch
 	expect(result.text).toBe("[en] このスクリプトを直して\n\n```sh\necho こんにちは\n```\nplease");
 });
 
+test("only the explanation is translated: command lines below it and inline code come back as written", async () => {
+	const { runner } = await load();
+	const prompt = "`集計する()` を説明して\n!printf '日本語'\n/model 日本語\n$print('日本語')\n`注文` も";
+	const result = await runner.emitInput(prompt, undefined, "interactive");
+	expect(result.text).toBe(
+		"[en] `集計する()` を説明して\n!printf '日本語'\n/model 日本語\n$print('日本語')\n[en] `注文` も",
+	);
+	// The translator never saw the identifiers or the command lines.
+	expect(requests.map(request => request.messages[0]?.content).sort()).toEqual(["`C0` も", "`C0` を説明して"]);
+});
+
+test("a block whose inline code does not survive translation is sent as written", async () => {
+	dropsCode = true;
+	const { runner } = await load();
+	const result = await runner.emitInput("`集計する()` を直して\n\nテストも直して", undefined, "interactive");
+	expect(result.text).toBe("`集計する()` を直して\n\n[en] テストも直して");
+});
+
 test("commands and prompts without Japanese are sent as written", async () => {
 	const { runner } = await load();
-	for (const prompt of ["/model 日本語", "!echo 日本語", "$print('日本語')", "fix the build"]) {
+	for (const prompt of ["/model 日本語", "!echo 日本語", "$print('日本語')", "fix the build", "run `集計する()`"]) {
 		expect(await runner.emitInput(prompt, undefined, "interactive")).toEqual({});
 	}
 	expect(requests).toEqual([]);

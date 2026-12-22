@@ -28,17 +28,24 @@ type Lang = "ja" | "en";
 
 export interface MarkdownBlock {
 	text: string;
-	/** False for fenced code and blank lines, which are never translated. */
+	/** False for fenced code, command lines and blank lines, which are never translated. */
 	prose: boolean;
 }
 
-/** Splits markdown into runs of prose lines and the code fences and blank lines between them; joining the texts with "\n" gives the input back. */
+const INLINE_CODE = /`[^`\n]+`/g;
+const CODE_PLACEHOLDER = /`C(\d+)`/g;
+
+/**
+ * Splits markdown into runs of prose lines and what lies between them: code fences, blank lines, and
+ * lines opening with `/`, `!` or `$` (commands, also below an explanation). Joining the texts with
+ * "\n" gives the input back.
+ */
 export function splitMarkdown(text: string): MarkdownBlock[] {
 	const blocks: MarkdownBlock[] = [];
 	let fence: string | undefined;
 	for (const line of text.split("\n")) {
 		const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
-		const prose = fence === undefined && marker === undefined && line.trim() !== "";
+		const prose = fence === undefined && marker === undefined && line.trim() !== "" && !/^[/!$]/.test(line);
 		if (fence === undefined) fence = marker;
 		else if (marker?.startsWith(fence)) fence = undefined;
 		const last = blocks.at(-1);
@@ -50,13 +57,20 @@ export function splitMarkdown(text: string): MarkdownBlock[] {
 
 function needsTranslation(block: MarkdownBlock, target: Lang): boolean {
 	if (!block.prose) return false;
-	if (target === "en") return JAPANESE.test(block.text);
-	// An English paragraph quoting some Japanese still needs translating; a Japanese one naming English terms does not.
 	const prose = block.text.replace(NOT_PROSE, "");
+	if (target === "en") return JAPANESE.test(prose);
+	// An English paragraph quoting some Japanese still needs translating; a Japanese one naming English terms does not.
 	return (prose.match(LATIN_CHARS)?.length ?? 0) > (prose.match(JAPANESE_CHARS)?.length ?? 0);
 }
 
-async function translate(text: string, target: Lang): Promise<string> {
+/**
+ * Translates one prose block. Inline code travels as numbered stand-ins, because the model translates
+ * identifiers and sometimes drops the backticks; a translation that loses a stand-in is discarded and
+ * the block is returned as written.
+ */
+async function translate(source: string, target: Lang): Promise<string> {
+	const code: string[] = [];
+	const text = source.replace(INLINE_CODE, span => `\`C${code.push(span) - 1}\``);
 	const baseUrl = process.env.PLAMO_TRANSLATE_URL ?? "http://127.0.0.1:8000/v1";
 	const response = await fetch(`${baseUrl}/chat/completions`, {
 		method: "POST",
@@ -78,7 +92,9 @@ async function translate(text: string, target: Lang): Promise<string> {
 	const translated = choice?.message?.content?.trim();
 	// A truncated translation would silently drop the end of the text.
 	if (!translated || choice?.finish_reason !== "stop") throw new Error("incomplete translation");
-	return translated;
+	const kept = [...translated.matchAll(CODE_PLACEHOLDER)].map(match => Number(match[1])).sort((a, b) => a - b);
+	if (kept.length !== code.length || kept.some((index, at) => index !== at)) return source;
+	return translated.replace(CODE_PLACEHOLDER, (_span, index: string) => code[Number(index)] as string);
 }
 
 export default function plamoTranslate(pi: ExtensionAPI): void {
