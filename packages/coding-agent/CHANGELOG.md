@@ -4,6 +4,7 @@
 
 ### Added
 
+- Extension reply renderers (`registerAssistantTextRenderer`) now also transform shown thinking blocks; the context's new `kind` field tells `"thinking"` from `"text"`
 - Added the "Thinking titles instead of summaries" setting (`thinkingTitles`), which shows what Claude is working on in the thinking block and the working line while it thinks.
 - Added Grok Voice 3.0 for `/live` calls on Stencil Cloud: set `live.model` to `xai/grok-voice-3.0`. It uses this machine's microphone and speaker, not a remote viewer's.
 - `generate_image` now works with only a Stencil login, using Grok Imagine Image 2.0 when no other image provider is available.

@@ -107,6 +107,11 @@ export interface AssistantTextRenderContext {
 	 * blocks down, so do not persist it as a permanent key.
 	 */
 	contentIndex: number;
+	/**
+	 * What the block is. A `"thinking"` block is only drawn while thinking is shown; `contentIndex`
+	 * is then the first thinking block of the run drawn together.
+	 */
+	kind: "text" | "thinking";
 	/** The block's markdown as drawn so far, after any earlier renderer. */
 	text: string;
 	/** True while the block may still grow; false for its final render, a block sealed at a tool call, and later redraws. */
@@ -114,7 +119,7 @@ export interface AssistantTextRenderContext {
 }
 
 /**
- * Display-only transform of one assistant text block: returns the markdown to draw, or `undefined`
+ * Display-only transform of one assistant text or thinking block: returns the markdown to draw, or `undefined`
  * to draw `context.text` unchanged. The session, exports and model context keep the original text.
  */
 export type AssistantTextRenderer = (context: AssistantTextRenderContext) => string | undefined;

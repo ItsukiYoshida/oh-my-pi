@@ -487,7 +487,13 @@ describe("ExtensionRunner", () => {
 			expect(makeRunner(loaded).getAssistantTextRenderers()).toEqual([]);
 			const [renderer] = makeRunner(loaded, { settings: assistantTextOn() }).getAssistantTextRenderers();
 			expect(
-				renderer?.({ message: createAssistantMessage("hi"), contentIndex: 0, text: "hi", streaming: false }),
+				renderer?.({
+					message: createAssistantMessage("hi"),
+					contentIndex: 0,
+					kind: "text",
+					text: "hi",
+					streaming: false,
+				}),
 			).toBe("HI");
 		});
 
