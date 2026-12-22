@@ -61,7 +61,8 @@ async function translate(text: string, target: Lang): Promise<string> {
 		body: JSON.stringify({
 			model: MODEL,
 			messages: [{ role: "user", content: text }],
-			chat_template_kwargs: { target_lang: target },
+			// Without `form` the register drifts between paragraphs (da/dearu here, casual there).
+			chat_template_kwargs: target === "ja" ? { target_lang: target, form: "polite" } : { target_lang: target },
 			temperature: 0,
 			max_tokens: 4096,
 			stop: ["<|plamo:tag|>", "<|plamo:bos|>"],
