@@ -20,6 +20,9 @@ const RETRY_AFTER_MS = 30_000;
 /** Matches vLLM's `--max-num-seqs` in the model card; more would only wait in its queue and time out. */
 const MAX_DISPLAY_REQUESTS = 4;
 const CACHE_LIMIT = 5000;
+// ponytail: paragraphs dropped from a full backlog stay untranslated until their reply is drawn again;
+// persist the cache across restarts if resumed history should come back translated.
+const MAX_BACKLOG = 200;
 
 type Lang = "ja" | "en";
 
@@ -104,34 +107,40 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 	const cache = new Map<string, string>();
 	/** Block text being translated => timestamps of the replies drawing it. */
 	const waiting = new Map<string, Set<number>>();
-	const queue: (() => void)[] = [];
+	/** Paragraphs not sent yet, newest last. */
+	const backlog: string[] = [];
 	let running = 0;
 	let retryAt = 0;
 
-	async function translateForDisplay(text: string): Promise<void> {
-		if (running >= MAX_DISPLAY_REQUESTS) {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			queue.push(resolve);
-			await promise;
-		} else running++;
-		try {
-			if (Date.now() < retryAt) return;
-			cache.set(text, await translate(text, "ja"));
-			if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
-		} catch (error) {
-			retryAt = Date.now() + RETRY_AFTER_MS;
-			pi.logger.warn("PLaMo translation failed; replies draw untranslated", { error });
-		} finally {
-			// Hand the slot to the next waiter instead of releasing it, so a new caller cannot overtake the queue.
-			const next = queue.shift();
-			if (next) next();
-			else running--;
+	function translateForDisplay(text: string): void {
+		backlog.push(text);
+		// Resuming a long session draws its whole history at once. Translating all of it oldest-first would
+		// keep the reply being read waiting for minutes, so the newest go first and the oldest are dropped.
+		if (backlog.length > MAX_BACKLOG) waiting.delete(backlog.shift() as string);
+		if (running < MAX_DISPLAY_REQUESTS) {
+			running++;
+			void drain();
+		}
+	}
+
+	async function drain(): Promise<void> {
+		for (let text = backlog.pop(); text !== undefined; text = backlog.pop()) {
+			if (Date.now() >= retryAt) {
+				try {
+					cache.set(text, await translate(text, "ja"));
+					if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
+				} catch (error) {
+					retryAt = Date.now() + RETRY_AFTER_MS;
+					pi.logger.warn("PLaMo translation failed; replies draw untranslated", { error });
+				}
+			}
 			const replies = waiting.get(text) ?? [];
 			waiting.delete(text);
 			const pending = [...waiting.values()];
 			// Redraw a reply once, when its last block lands: redrawing one already in scrollback rebuilds the scrollback.
 			for (const reply of replies) if (!pending.some(set => set.has(reply))) ui?.rerenderMessage(reply);
 		}
+		running--;
 	}
 
 	// ponytail: blocks are translated without their neighbours so finished paragraphs can be cached mid-stream;
@@ -149,7 +158,7 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 				if (replies) replies.add(message.timestamp);
 				else if (Date.now() >= retryAt) {
 					waiting.set(block.text, new Set([message.timestamp]));
-					void translateForDisplay(block.text);
+					translateForDisplay(block.text);
 				}
 				return block.text;
 			})

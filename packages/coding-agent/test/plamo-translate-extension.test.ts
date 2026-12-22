@@ -122,6 +122,18 @@ test("an English paragraph quoting Japanese is translated; a Japanese one naming
 	expect(draw(`${english}\n\n${japanese}`)).toBe(`[ja] ${english}\n\n${japanese}`);
 });
 
+test("a long history drawn at once translates its newest paragraphs first and gives up on the oldest", async () => {
+	const { draw, redrawn } = await load();
+	const paragraphs = Array.from({ length: 300 }, (_, index) => `Paragraph number ${index}.`);
+	draw(paragraphs.join("\n\n"));
+	await redrawn;
+	const sent = requests.map(request => request.messages[0]?.content);
+	// Four were already in flight when the rest arrived; after them the newest comes first.
+	expect(sent[4]).toBe("Paragraph number 299.");
+	expect(sent.length).toBeLessThan(300);
+	expect(sent).not.toContain("Paragraph number 50.");
+});
+
 test("the paragraph still being streamed is not translated", async () => {
 	const { draw, redrawn } = await load();
 	expect(draw("Done with step one.\n\nNow work", true)).toBe("Done with step one.\n\nNow work");
