@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import plamoTranslate, { splitMarkdown } from "../examples/extensions/plamo-translate";
 import type { ModelRegistry } from "../src/config/model-registry";
+import { Settings } from "../src/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
-import type { ExtensionUIContext } from "../src/extensibility/extensions/types";
+import type { ExtensionFormDialogResult, ExtensionUIContext, ToolInfo } from "../src/extensibility/extensions/types";
+import { wrapRegisteredTool } from "../src/extensibility/extensions/wrapper";
 import { SessionManager } from "../src/session/session-manager";
+import type { ToolSession } from "../src/tools";
+import { AskTool } from "../src/tools/ask";
+import { type HtmlForm, parseHtmlForm, spansText } from "../src/tools/html-form/parse";
 import { EventBus } from "../src/utils/event-bus";
 import { noopContextActions, noopExtensionActions } from "./helpers/sdk-bare-session";
 
@@ -49,7 +55,7 @@ afterEach(async () => {
 	else process.env.PLAMO_TRANSLATE_URL = previousUrl;
 });
 
-async function load() {
+async function load(tools: ToolInfo[] = []) {
 	const runtime = new ExtensionRuntime();
 	const extension = await loadExtensionFromFactory(plamoTranslate, process.cwd(), new EventBus(), runtime);
 	const runner = new ExtensionRunner(
@@ -63,13 +69,33 @@ async function load() {
 	const { promise: redrawn, resolve } = Promise.withResolvers<number>();
 	const rerenderMessage = vi.fn<ExtensionUIContext["rerenderMessage"]>(resolve);
 	const ui = { notify, rerenderMessage } as unknown as ExtensionUIContext;
-	runner.initialize(noopExtensionActions(), noopContextActions(), undefined, ui);
+	runner.initialize({ ...noopExtensionActions(), getAllTools: () => tools }, noopContextActions(), undefined, ui);
 	await runner.emit({ type: "session_start" });
 	const render = extension.assistantTextRenderers[0];
 	if (!render) throw new Error("Missing assistant text renderer");
 	const draw = (text: string, streaming = false) =>
 		render({ message: { timestamp: 7 } as AssistantMessage, contentIndex: 0, kind: "text", text, streaming }) ?? text;
 	return { runner, notify, rerenderMessage, redrawn, draw };
+}
+
+/** Asks `html` through the extension and the native ask tool; `answer` stands in for the user at the form shown. */
+async function askForm(html: string, answer: (form: HtmlForm) => ExtensionFormDialogResult) {
+	const native = new AskTool({
+		hasUI: false,
+		settings: Settings.isolated(),
+	} as unknown as ToolSession);
+	const { runner } = await load([native as unknown as ToolInfo]);
+	const context = {
+		hasUI: true,
+		ui: { formDialog: async (shown: string) => answer(parseHtmlForm(shown)) },
+		abort: () => {},
+	} as unknown as AgentToolContext;
+	runner.setNativeToolResolver(name =>
+		name === "ask" ? { tool: native as unknown as AgentTool, makeContext: () => context } : undefined,
+	);
+	const registered = runner.getRegisteredTool("ask");
+	if (!registered) throw new Error("ask was not replaced");
+	return wrapRegisteredTool(registered, runner).execute("ask", { html }, undefined, undefined, context);
 }
 
 test("splitting markdown keeps every byte and never marks fenced code as prose", () => {
@@ -176,6 +202,77 @@ test("a long history drawn at once translates its newest paragraphs first and gi
 	expect(sent[4]).toBe("Paragraph number 299.");
 	expect(sent.length).toBeLessThan(300);
 	expect(sent).not.toContain("Paragraph number 50.");
+});
+
+test("an ask form is shown in Japanese while the model gets the values it wrote", async () => {
+	const html = `<form><p>Pick a <strong>store</strong> for <code>sessions</code>.</p><pre>raw output</pre>
+		<fieldset><legend>Session store</legend>
+			<label><input type="radio" name="store" value="sqlite" checked> One file</label>
+			<label><input type="radio" name="store" value="redis"> Shared</label></fieldset>
+		<label>Region <select name="region"><option>East coast</option><option>West coast</option></select></label>
+		<label>Note <input type="text" name="note" value="keep me" placeholder="Anything else"></label></form>`;
+	let shown: HtmlForm | undefined;
+	const result = await askForm(html, form => {
+		shown = form;
+		return { data: { store: "redis", region: "West coast", note: "keep me" } };
+	});
+	const [intro, raw] = shown?.sections[0]?.blocks ?? [];
+	expect(intro).toMatchObject({
+		spans: [{ text: "[ja] Pick a store for " }, { text: "sessions", style: "code" }, { text: "." }],
+	});
+	expect(raw).toEqual({ kind: "pre", text: "raw output" });
+	expect(shown?.sections[1]?.title).toEqual([{ text: "[ja] Session store" }]);
+	const [store, region, note] = shown?.fields ?? [];
+	if (store?.kind !== "choice" || region?.kind !== "choice") throw new Error("Missing choices");
+	expect(store.options.map(option => [option.value, spansText(option.label), option.checked])).toEqual([
+		["sqlite", "[ja] One file", true],
+		["redis", "[ja] Shared", false],
+	]);
+	// Without a `value` an option submits its text: that has to stay the English one.
+	expect(region.options.map(option => [option.value, spansText(option.label)])).toEqual([
+		["East coast", "[ja] East coast"],
+		["West coast", "[ja] West coast"],
+	]);
+	expect(note).toMatchObject({ value: "keep me", placeholder: "[ja] Anything else" });
+	const block = result.content[0];
+	expect(block?.type === "text" && block.text).toBe(
+		`User answers:\n${JSON.stringify({ store: "redis", region: "West coast", note: "keep me" }, null, 2)}`,
+	);
+	// The transcript's record of the answers reads as the form did.
+	expect(result.details.answers[0]).toEqual({
+		name: "store",
+		question: "[ja] Session store",
+		answer: "[ja] Shared",
+	});
+});
+
+test("a card deck is shown in Japanese, its swipe directions included", async () => {
+	let shown: HtmlForm | undefined;
+	await askForm(
+		`<form><booldeck yes="Fix" no="Ignore"><card name="badge"><p>Badge is stale</p></card></booldeck></form>`,
+		form => {
+			shown = form;
+			return { data: { badge: true } };
+		},
+	);
+	expect(shown?.cards).toMatchObject([
+		{ name: "badge", yes: "[ja] Fix", no: "[ja] Ignore", blocks: [{ spans: [{ text: "[ja] Badge is stale" }] }] },
+	]);
+});
+
+test("a form is still asked, in English, when the translator is down", async () => {
+	status = 500;
+	let label: string | undefined;
+	await askForm(`<form><label>Your name <input name="who"></label></form>`, form => {
+		label = spansText(form.fields[0]?.label ?? []);
+		return { data: { who: "Ada" } };
+	});
+	expect(label).toBe("Your name");
+});
+
+test("a session without the ask tool does not gain one", async () => {
+	const { runner } = await load();
+	expect(runner.getRegisteredTool("ask")).toBeUndefined();
 });
 
 test("the paragraph still being streamed is not translated", async () => {
