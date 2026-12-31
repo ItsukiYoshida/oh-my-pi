@@ -53,10 +53,10 @@ export function splitMarkdown(text: string): MarkdownBlock[] {
 	const blocks: MarkdownBlock[] = [];
 	let fence: string | undefined;
 	for (const line of text.split("\n")) {
-		const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+		const [, marker, info] = /^\s*(`{3,}|~{3,})(.*)$/.exec(line) ?? [];
 		const prose = fence === undefined && marker === undefined && line.trim() !== "" && !/^[/!$]/.test(line);
 		if (fence === undefined) fence = marker;
-		else if (marker?.startsWith(fence)) fence = undefined;
+		else if (marker?.startsWith(fence) && info?.trim() === "") fence = undefined;
 		const last = blocks.at(-1);
 		if (last?.prose === prose) last.text += `\n${line}`;
 		else blocks.push({ text: line, prose });

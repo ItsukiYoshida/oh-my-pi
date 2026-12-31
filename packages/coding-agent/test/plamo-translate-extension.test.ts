@@ -140,6 +140,28 @@ test("a code span fenced by several backticks is protected whole, inner backtick
 	expect(requests.map(request => request.messages[0]?.content)).toEqual(["説明して `C0` を"]);
 });
 
+test("a fence marker followed by text does not end the code block", async () => {
+	const { runner } = await load();
+	const code = "```text\n```sample\n集計 = 1\n```";
+	const result = await runner.emitInput(`説明\n\n${code}\n直して`, undefined, "interactive");
+	expect(result.text).toBe(`[en] 説明\n\n${code}\n[en] 直して`);
+	expect(requests.map(request => request.messages[0]?.content).sort()).toEqual(["直して", "説明"]);
+});
+
+test("a code span wrapped over two lines is protected in prompts and replies", async () => {
+	const { runner, draw, redrawn } = await load();
+	const prompt = await runner.emitInput("次の `集計\n注文` を直して", undefined, "interactive");
+	expect(prompt.text).toBe("[en] 次の `集計\n注文` を直して");
+	const reply = "Rename `first name\nsecond name` everywhere.";
+	draw(reply);
+	await redrawn;
+	expect(draw(reply)).toBe(`[ja] ${reply}`);
+	expect(requests.map(request => request.messages[0]?.content)).toEqual([
+		"次の `C0` を直して",
+		"Rename `C0` everywhere.",
+	]);
+});
+
 test("a block whose inline code does not survive translation is sent as written", async () => {
 	dropsCode = true;
 	const { runner } = await load();
