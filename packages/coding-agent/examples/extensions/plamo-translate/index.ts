@@ -53,7 +53,8 @@ export function splitMarkdown(text: string): MarkdownBlock[] {
 	const blocks: MarkdownBlock[] = [];
 	let fence: string | undefined;
 	for (const line of text.split("\n")) {
-		const [, marker, info] = /^\s*(`{3,}|~{3,})(.*)$/.exec(line) ?? [];
+		// No `$` at the end: `.` stops before the "\r" of a CRLF line, so the fence would not match.
+		const [, marker, info] = /^\s*(`{3,}|~{3,})(.*)/.exec(line) ?? [];
 		const prose = fence === undefined && marker === undefined && line.trim() !== "" && !/^[/!$]/.test(line);
 		if (fence === undefined) fence = marker;
 		else if (marker?.startsWith(fence) && info?.trim() === "") fence = undefined;
@@ -107,7 +108,8 @@ async function translate(
 	if (!translated || choice?.finish_reason !== "stop") throw new Error("incomplete translation");
 	const kept = [...translated.matchAll(CODE_PLACEHOLDER)].map(match => Number(match[1])).sort((a, b) => a - b);
 	if (kept.length !== code.length || kept.some((index, at) => index !== at)) return source;
-	return translated.replace(CODE_PLACEHOLDER, (_span, index: string) => code[Number(index)] as string);
+	const restored = translated.replace(CODE_PLACEHOLDER, (_span, index: string) => code[Number(index)] as string);
+	return source.endsWith("\r") ? `${restored}\r` : restored;
 }
 
 const CODE_TAGS: Record<string, true> = { code: true, kbd: true, samp: true, tt: true };

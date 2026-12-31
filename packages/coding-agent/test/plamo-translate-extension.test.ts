@@ -148,6 +148,14 @@ test("a fence marker followed by text does not end the code block", async () => 
 	expect(requests.map(request => request.messages[0]?.content).sort()).toEqual(["直して", "説明"]);
 });
 
+test("a CRLF code block is not translated and line endings are kept", async () => {
+	const { runner } = await load();
+	const code = "```text\r\n集計 = 1\r\n```\r";
+	const result = await runner.emitInput(`説明\r\n\r\n${code}\n直して`, undefined, "interactive");
+	expect(result.text).toBe(`[en] 説明\r\n\r\n${code}\n[en] 直して`);
+	expect(requests.some(request => request.messages[0]?.content.includes("集計"))).toBe(false);
+});
+
 test("a code span wrapped over two lines is protected in prompts and replies", async () => {
 	const { runner, draw, redrawn } = await load();
 	const prompt = await runner.emitInput("次の `集計\n注文` を直して", undefined, "interactive");
