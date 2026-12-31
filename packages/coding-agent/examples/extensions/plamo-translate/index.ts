@@ -34,7 +34,8 @@ export interface MarkdownBlock {
 	prose: boolean;
 }
 
-const CODE_PLACEHOLDER = /`C(\d+)`/g;
+/** The model rewrites the backticks of a term it reads as quoted (`という日本語`) into quotation marks. */
+const CODE_PLACEHOLDER = /[`"'“‘「『]C(\d+)[`"'”’」』]/g;
 
 /**
  * Splits markdown into runs of prose lines and what lies between them: code fences, blank lines, and

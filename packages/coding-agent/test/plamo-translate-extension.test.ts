@@ -19,19 +19,23 @@ let requests: TranslateRequest[];
 let status: number;
 /** Makes the stand-in translator lose inline code, as the model sometimes does. */
 let dropsCode: boolean;
+/** Opening and closing mark the stand-in translator puts around inline code instead of backticks. */
+let quotesCode: string | undefined;
 const previousUrl = process.env.PLAMO_TRANSLATE_URL;
 
 beforeEach(() => {
 	requests = [];
 	status = 200;
 	dropsCode = false;
+	quotesCode = undefined;
 	// Stands in for PLaMo: "translates" by tagging the text with the target language.
 	server = Bun.serve({
 		port: 0,
 		async fetch(request) {
 			const body = (await request.json()) as TranslateRequest;
 			requests.push(body);
-			const text = body.messages[0]?.content ?? "";
+			let text = body.messages[0]?.content ?? "";
+			if (quotesCode) text = text.replace(/`(C\d+)`/g, `${quotesCode[0]}$1${quotesCode[1]}`);
 			const content = `[${body.chat_template_kwargs.target_lang}] ${dropsCode ? text.replaceAll("`", "") : text}`;
 			return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] }, { status });
 		},
@@ -116,6 +120,16 @@ test("a block whose inline code does not survive translation is sent as written"
 	const result = await runner.emitInput("`集計する()` を直して\n\nテストも直して", undefined, "interactive");
 	expect(result.text).toBe("`集計する()` を直して\n\n[en] テストも直して");
 });
+
+test.each(['""', "''", "“”", "‘’", "「」", "『』"])(
+	"inline code comes back as written when the translator quotes it with %s",
+	async quotes => {
+		quotesCode = quotes;
+		const { runner } = await load();
+		const result = await runner.emitInput("`併売` という日本語は不自然です", undefined, "interactive");
+		expect(result.text).toBe("[en] `併売` という日本語は不自然です");
+	},
+);
 
 test("commands and prompts without Japanese are sent as written", async () => {
 	const { runner } = await load();
