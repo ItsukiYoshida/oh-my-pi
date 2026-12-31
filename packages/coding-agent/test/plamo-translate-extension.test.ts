@@ -11,6 +11,7 @@ import { wrapRegisteredTool } from "../src/extensibility/extensions/wrapper";
 import { SessionManager } from "../src/session/session-manager";
 import type { ToolSession } from "../src/tools";
 import { AskTool } from "../src/tools/ask";
+import { choiceValue } from "../src/tools/html-form/data";
 import { type HtmlForm, parseHtmlForm, spansText } from "../src/tools/html-form/parse";
 import { EventBus } from "../src/utils/event-bus";
 import { noopContextActions, noopExtensionActions } from "./helpers/sdk-bare-session";
@@ -27,6 +28,8 @@ let status: number;
 let dropsCode: boolean;
 /** Opening and closing mark the stand-in translator puts around inline code instead of backticks. */
 let quotesCode: string | undefined;
+/** Translations the stand-in translator gives instead of tagging the text. */
+let translations: Record<string, string>;
 const previousUrl = process.env.PLAMO_TRANSLATE_URL;
 
 beforeEach(() => {
@@ -34,6 +37,7 @@ beforeEach(() => {
 	status = 200;
 	dropsCode = false;
 	quotesCode = undefined;
+	translations = {};
 	// Stands in for PLaMo: "translates" by tagging the text with the target language.
 	server = Bun.serve({
 		port: 0,
@@ -42,7 +46,9 @@ beforeEach(() => {
 			requests.push(body);
 			let text = body.messages[0]?.content ?? "";
 			if (quotesCode) text = text.replace(/`(C\d+)`/g, `${quotesCode[0]}$1${quotesCode[1]}`);
-			const content = `[${body.chat_template_kwargs.target_lang}] ${dropsCode ? text.replaceAll("`", "") : text}`;
+			const content =
+				translations[text] ??
+				`[${body.chat_template_kwargs.target_lang}] ${dropsCode ? text.replaceAll("`", "") : text}`;
 			return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] }, { status });
 		},
 	});
@@ -274,6 +280,40 @@ test("an ask form is shown in Japanese while the model gets the values it wrote"
 		question: "[ja] Session store",
 		answer: "[ja] Shared",
 	});
+});
+
+test.each(["radio", "checkbox"])("translating a %s group does not change which answers it takes", async type => {
+	translations = {
+		Approve: "承認する",
+		Other: "その他",
+		"Use `C0`": "`C0` を使う",
+		"Other requirements": "その他の要件",
+	};
+	const group = (name: string, label: string) =>
+		`<fieldset><legend>Other requirements</legend>
+			<label><input type="${type}" name="${name}" value="approve">Approve</label>
+			<label><input type="${type}" name="${name}" value="last">${label}</label></fieldset>`;
+	const html = `<form>${group("explicit", "Other")}${group("code", "Use <code>other</code>")}${group("plain", "Approve")}</form>`;
+	let shown: HtmlForm | undefined;
+	await askForm(html, form => {
+		shown = form;
+		return { data: {} };
+	});
+	const answers = (form: HtmlForm | undefined) =>
+		form?.fields.map(field =>
+			field.kind === "choice" ? [field.name, field.other, choiceValue(field, new Set([1]), "not-listed")] : [],
+		);
+	expect(answers(shown)).toEqual(answers(parseHtmlForm(html)));
+	const labels = shown?.fields.map(field =>
+		field.kind === "choice" ? field.options.map(option => spansText(option.label)) : [],
+	);
+	expect(labels).toEqual([
+		["承認する", "Other"],
+		["承認する", "Use other"],
+		["承認する", "承認する"],
+	]);
+	// Only options decide the answers; a heading that opens with "Other" is translated.
+	expect(shown?.sections.map(section => spansText(section.title))).toContain("その他の要件");
 });
 
 test("a card deck is shown in Japanese, its swipe directions included", async () => {

@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import { parseHtmlForm, spansText } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import { Element, type Node, parseHTML, Text } from "@oh-my-pi/pi-utils/dom";
 
 /**
@@ -131,6 +132,8 @@ const INLINE_TAGS: Record<string, true> = {
 const VERBATIM_TAGS: Record<string, true> = { pre: true, script: true, style: true, svg: true, textarea: true };
 /** Attributes the form shows as text. `value` is not one: it is the answer the model reads. */
 const SHOWN_ATTRIBUTES = ["placeholder", "aria-label", "yes", "no"];
+/** As the native form: a radio or checkbox group with such a label gets no free-text answer added. */
+const OTHER_OPTION = /^\s*other\b/i;
 
 function inlineMarkdown(node: Node): string {
 	if (node instanceof Text) return node.data;
@@ -143,10 +146,25 @@ async function translateForm(html: string, signal: AbortSignal): Promise<string>
 	const { document } = parseHTML(html);
 	const form = document.querySelector("form");
 	if (!form) return html;
+	const optionLabels = parseHtmlForm(html).fields.flatMap(field =>
+		field.kind === "choice" && !field.select
+			? field.options.map(option => spansText(option.label).replace(/\s+/g, " ").trim())
+			: [],
+	);
 	const jobs: Promise<void>[] = [];
 	const queue = (source: string, apply: (translated: string) => void): void => {
 		const text = source.replace(/\s+/g, " ").trim();
-		if (needsTranslation({ text, prose: true }, "ja")) jobs.push(translate(text, "ja", signal).then(apply));
+		if (!needsTranslation({ text, prose: true }, "ja")) return;
+		const shown = text.replaceAll("`", "");
+		const opensOption = optionLabels.some(label => label.startsWith(shown));
+		jobs.push(
+			translate(text, "ja", signal).then(translated => {
+				// Such an option stays in English: its translation would add or remove the group's free-text answer.
+				const changesAnswers =
+					opensOption && OTHER_OPTION.test(shown) !== OTHER_OPTION.test(translated.replaceAll("`", ""));
+				if (!changesAnswers) apply(translated);
+			}),
+		);
 	};
 	// ponytail: a sentence is translated whole, so bold and italics inside it are lost (code is kept);
 	// send them as placeholders too if forms come to rely on emphasis.
