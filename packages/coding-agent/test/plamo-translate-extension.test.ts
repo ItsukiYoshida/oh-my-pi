@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import plamoTranslate, { splitMarkdown } from "../examples/extensions/plamo-translate";
 import type { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
@@ -61,16 +62,25 @@ afterEach(async () => {
 	else process.env.PLAMO_TRANSLATE_URL = previousUrl;
 });
 
-async function load(tools: ToolInfo[] = []) {
+/** Stands in for the fallback model: answers a batch by tagging each text. */
+function mockFallback(answer = (texts: string[]) => texts.map(text => `[gpt] ${text}`)) {
+	registerMockApi();
+	return createMockModel({
+		handler: context => ({
+			content: [JSON.stringify(answer(JSON.parse(context.messages[0]?.content as string) as string[]))],
+		}),
+	});
+}
+
+async function load(tools: ToolInfo[] = [], fallback?: MockModel) {
 	const runtime = new ExtensionRuntime();
 	const extension = await loadExtensionFromFactory(plamoTranslate, process.cwd(), new EventBus(), runtime);
-	const runner = new ExtensionRunner(
-		[extension],
-		runtime,
-		process.cwd(),
-		SessionManager.inMemory(process.cwd()),
-		{} as ModelRegistry,
-	);
+	const runner = new ExtensionRunner([extension], runtime, process.cwd(), SessionManager.inMemory(process.cwd()), {
+		find: (provider: string, id: string) =>
+			provider === "openai-codex" && id === "gpt-6.2-sol" ? fallback : undefined,
+		hasConfiguredAuth: () => true,
+		resolver: () => "key",
+	} as unknown as ModelRegistry);
 	const notify = vi.fn<ExtensionUIContext["notify"]>();
 	const { promise: redrawn, resolve } = Promise.withResolvers<number>();
 	const rerenderMessage = vi.fn<ExtensionUIContext["rerenderMessage"]>(resolve);
@@ -85,12 +95,12 @@ async function load(tools: ToolInfo[] = []) {
 }
 
 /** Asks `html` through the extension and the native ask tool; `answer` stands in for the user at the form shown. */
-async function askForm(html: string, answer: (form: HtmlForm) => ExtensionFormDialogResult) {
+async function askForm(html: string, answer: (form: HtmlForm) => ExtensionFormDialogResult, fallback?: MockModel) {
 	const native = new AskTool({
 		hasUI: false,
 		settings: Settings.isolated(),
 	} as unknown as ToolSession);
-	const { runner } = await load([native as unknown as ToolInfo]);
+	const { runner } = await load([native as unknown as ToolInfo], fallback);
 	const context = {
 		hasUI: true,
 		ui: { formDialog: async (shown: string) => answer(parseHtmlForm(shown)) },
@@ -207,6 +217,79 @@ test("when the translator is down the prompt is sent as written and the user is 
 	expect(await runner.emitInput("ビルドを直して", undefined, "interactive")).toEqual({});
 	expect(notify).toHaveBeenCalledTimes(1);
 	expect(notify.mock.calls[0]?.[1]).toBe("warning");
+});
+
+test("while PLaMo is down the fallback model translates, code kept, and the user is told once", async () => {
+	status = 500;
+	const { runner, notify, draw, redrawn } = await load([], mockFallback());
+	const prompt = await runner.emitInput("`集計` を直して", undefined, "interactive");
+	expect(prompt.text).toBe("[gpt] `集計` を直して");
+	draw("Fixed the build.");
+	await redrawn;
+	expect(draw("Fixed the build.")).toBe("[gpt] Fixed the build.");
+	expect(notify).toHaveBeenCalledTimes(1);
+	// The dead server is left alone until its retry time.
+	expect(requests).toHaveLength(1);
+}, 10_000);
+
+test("a form goes to the fallback model in a few requests, each text back in its place", async () => {
+	status = 500;
+	const fallback = mockFallback();
+	const options = Array.from(
+		{ length: 20 },
+		(_, i) => `<label><input type="radio" name="a" value="${i}">Choice ${i}</label>`,
+	);
+	let labels: string[] = [];
+	await askForm(
+		`<form>${options.join("")}</form>`,
+		form => {
+			const field = form.fields[0];
+			if (field?.kind === "choice") labels = field.options.map(option => spansText(option.label));
+			return { data: {} };
+		},
+		fallback,
+	);
+	expect(labels).toEqual(Array.from({ length: 20 }, (_, i) => `[gpt] Choice ${i}`));
+	expect(fallback.calls).toHaveLength(2);
+});
+
+test("a fallback reply that drops a text is not matched to the wrong ones", async () => {
+	status = 500;
+	const { runner } = await load(
+		[],
+		mockFallback(texts => texts.slice(1)),
+	);
+	expect(await runner.emitInput("一つ目\n\n二つ目", undefined, "interactive")).toEqual({});
+});
+
+test("the fallback model is not used while PLaMo answers", async () => {
+	const fallback = mockFallback();
+	const { runner } = await load([], fallback);
+	expect((await runner.emitInput("直して", undefined, "interactive")).text).toBe("[en] 直して");
+	expect(fallback.calls).toHaveLength(0);
+});
+
+test("translation returns to PLaMo once it is back", async () => {
+	status = 500;
+	const { runner } = await load([], mockFallback());
+	expect((await runner.emitInput("一つ目", undefined, "interactive")).text).toBe("[gpt] 一つ目");
+	status = 200;
+	const later = Date.now() + 31_000;
+	const clock = vi.spyOn(Date, "now").mockReturnValue(later);
+	try {
+		expect((await runner.emitInput("二つ目", undefined, "interactive")).text).toBe("[en] 二つ目");
+	} finally {
+		clock.mockRestore();
+	}
+});
+
+test("a prompt is sent as written when the fallback model fails too", async () => {
+	registerMockApi();
+	status = 500;
+	const fallback = createMockModel({ handler: () => ({ throw: "quota" }) });
+	const { runner, notify } = await load([], fallback);
+	expect(await runner.emitInput("直して", undefined, "interactive")).toEqual({});
+	expect(notify.mock.calls.at(-1)?.[0]).toContain("prompt sent as written");
 });
 
 test("a reply is drawn in Japanese once translated, redrawn once, with code and Japanese text left alone", async () => {

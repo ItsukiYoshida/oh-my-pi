@@ -1,6 +1,8 @@
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
 import { parseHtmlForm, spansText } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import { Element, type Node, parseHTML, Text } from "@oh-my-pi/pi-utils/dom";
+import { FallbackTranslator } from "./fallback";
 
 /**
  * Japanese in, English to the model, Japanese on screen: prompts are translated to English before
@@ -10,6 +12,7 @@ import { Element, type Node, parseHTML, Text } from "@oh-my-pi/pi-utils/dom";
  *
  * Talks to an OpenAI-compatible server running PLaMo 3 Translate (Built with PLaMo):
  *   vllm serve pfnet/plamo-3-translate-31b-NVFP4 --trust-remote-code --served-model-name plamo-3-translate
+ * While that server fails, text goes to the chat model in `fallback.ts` if omp is signed in to its provider.
  */
 const MODEL = "plamo-3-translate";
 const JAPANESE = /[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Han}]/u;
@@ -29,12 +32,24 @@ const FORM_TIMEOUT_MS = 10_000;
 const RETRY_AFTER_MS = 30_000;
 /** Matches vLLM's `--max-num-seqs` in the model card; more would only wait in its queue and time out. */
 const MAX_DISPLAY_REQUESTS = 4;
+/** Paragraphs handed to the fallback model at once; it sends them as a few requests. */
+const MAX_FALLBACK_BATCH = 40;
 const CACHE_LIMIT = 5000;
 // ponytail: paragraphs dropped from a full backlog stay untranslated until their reply is drawn again;
 // persist the cache across restarts if resumed history should come back translated.
 const MAX_BACKLOG = 200;
 
 type Lang = "ja" | "en";
+
+interface SendOptions {
+	timeoutMs: number;
+	/** May wait a few seconds to share a request with later texts. */
+	paced?: boolean;
+	signal?: AbortSignal;
+}
+
+/** Sends one text to a translator. Rejects unless the whole translation came back. */
+type Send = (text: string, target: Lang, options: SendOptions) => Promise<string>;
 
 export interface MarkdownBlock {
 	text: string;
@@ -74,18 +89,7 @@ function needsTranslation(block: MarkdownBlock, target: Lang): boolean {
 	return (prose.match(LATIN_CHARS)?.length ?? 0) > (prose.match(JAPANESE_CHARS)?.length ?? 0);
 }
 
-/**
- * Translates one prose block. Inline code travels as numbered stand-ins, because the model translates
- * identifiers and sometimes drops the backticks; a translation that loses a stand-in is discarded and
- * the block is returned as written.
- */
-async function translate(
-	source: string,
-	target: Lang,
-	signal: AbortSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-): Promise<string> {
-	const code: string[] = [];
-	const text = source.replace(INLINE_CODE, span => `\`C${code.push(span) - 1}\``);
+async function sendToPlamo(text: string, target: Lang, signal: AbortSignal): Promise<string> {
 	const baseUrl = process.env.PLAMO_TRANSLATE_URL ?? "http://127.0.0.1:8000/v1";
 	const response = await fetch(`${baseUrl}/chat/completions`, {
 		method: "POST",
@@ -107,6 +111,23 @@ async function translate(
 	const translated = choice?.message?.content?.trim();
 	// A truncated translation would silently drop the end of the text.
 	if (!translated || choice?.finish_reason !== "stop") throw new Error("incomplete translation");
+	return translated;
+}
+
+/**
+ * Translates one prose block. Inline code travels as numbered stand-ins, because the model translates
+ * identifiers and sometimes drops the backticks; a translation that loses a stand-in is discarded and
+ * the block is returned as written.
+ */
+async function translate(
+	send: Send,
+	source: string,
+	target: Lang,
+	options: SendOptions = { timeoutMs: REQUEST_TIMEOUT_MS },
+): Promise<string> {
+	const code: string[] = [];
+	const text = source.replace(INLINE_CODE, span => `\`C${code.push(span) - 1}\``);
+	const translated = await send(text, target, options);
 	const kept = [...translated.matchAll(CODE_PLACEHOLDER)].map(match => Number(match[1])).sort((a, b) => a - b);
 	if (kept.length !== code.length || kept.some((index, at) => index !== at)) return source;
 	const restored = translated.replace(CODE_PLACEHOLDER, (_span, index: string) => code[Number(index)] as string);
@@ -142,7 +163,7 @@ function inlineMarkdown(node: Node): string {
 }
 
 /** Translates the text an `ask` form shows. Control names and submitted values are those of `html`. */
-async function translateForm(html: string, signal: AbortSignal): Promise<string> {
+async function translateForm(send: Send, html: string, signal: AbortSignal | undefined): Promise<string> {
 	const { document } = parseHTML(html);
 	const form = document.querySelector("form");
 	if (!form) return html;
@@ -158,7 +179,7 @@ async function translateForm(html: string, signal: AbortSignal): Promise<string>
 		const shown = text.replaceAll("`", "");
 		const opensOption = optionLabels.some(label => label.startsWith(shown));
 		jobs.push(
-			translate(text, "ja", signal).then(translated => {
+			translate(send, text, "ja", { timeoutMs: FORM_TIMEOUT_MS, signal }).then(translated => {
 				// Such an option stays in English: its translation would add or remove the group's free-text answer.
 				const changesAnswers =
 					opensOption && OTHER_OPTION.test(shown) !== OTHER_OPTION.test(translated.replaceAll("`", ""));
@@ -221,8 +242,40 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 	pi.setLabel("PLaMo Translate");
 
 	let ui: ExtensionUIContext | undefined;
+	let fallback: FallbackTranslator | undefined;
+	let plamoRetryAt = 0;
+	let fallbackAnnounced = false;
+
+	const send: Send = async (text, target, { timeoutMs, paced, signal }) => {
+		const model = fallback?.model();
+		if (!fallback || !model || Date.now() >= plamoRetryAt) {
+			try {
+				const timeout = AbortSignal.timeout(timeoutMs);
+				const translated = await sendToPlamo(text, target, signal ? AbortSignal.any([signal, timeout]) : timeout);
+				fallbackAnnounced = false;
+				return translated;
+			} catch (error) {
+				if (!fallback || !model || signal?.aborted) throw error;
+				plamoRetryAt = Date.now() + RETRY_AFTER_MS;
+				pi.logger.warn("PLaMo translation failed; using the fallback model", { error });
+				if (!fallbackAnnounced) {
+					fallbackAnnounced = true;
+					// Said aloud: text that stayed on this machine now goes to another provider.
+					ui?.notify(
+						`PLaMo is unavailable; translating with ${FallbackTranslator.label} until it is back.`,
+						"warning",
+					);
+				}
+			}
+		}
+		// Full time again: a PLaMo server that hangs must not use up the fallback's.
+		const language = target === "ja" ? "Japanese in polite form (です・ます)" : "English";
+		return untilAborted(signal, fallback.translate(model, text, language, { timeoutMs, paced }));
+	};
+
 	pi.on("session_start", (_event, ctx) => {
 		ui = ctx.ui;
+		fallback = new FallbackTranslator(ctx.modelRegistry);
 		// Registered here, not at load: sessions that cannot prompt the user have no `ask`, and must not gain one.
 		const native = pi.getAllTools().find(tool => tool.name === "ask");
 		if (!native) return;
@@ -251,12 +304,11 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 				if (typeof args?.html !== "string" || Date.now() < retryAt) return toolCtx.invokeTool(args);
 				let html = args.html;
 				try {
-					const timeout = AbortSignal.timeout(FORM_TIMEOUT_MS);
-					html = await translateForm(html, signal ? AbortSignal.any([signal, timeout]) : timeout);
+					html = await translateForm(send, html, signal);
 				} catch (error) {
 					if (!signal?.aborted) {
 						retryAt = Date.now() + RETRY_AFTER_MS;
-						pi.logger.warn("PLaMo translation failed; form shown untranslated", { error });
+						pi.logger.warn("Translation failed; form shown untranslated", { error });
 					}
 				}
 				return toolCtx.invokeTool({ ...args, html });
@@ -272,12 +324,12 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 		try {
 			const blocks = splitMarkdown(event.text);
 			const texts = await Promise.all(
-				blocks.map(block => (needsTranslation(block, "en") ? translate(block.text, "en") : block.text)),
+				blocks.map(block => (needsTranslation(block, "en") ? translate(send, block.text, "en") : block.text)),
 			);
 			return { text: texts.join("\n") };
 		} catch (error) {
 			const reason = error instanceof Error ? error.message : String(error);
-			ctx.ui.notify(`PLaMo translation failed (${reason}); prompt sent as written.`, "warning");
+			ctx.ui.notify(`Translation failed (${reason}); prompt sent as written.`, "warning");
 		}
 	});
 
@@ -294,7 +346,12 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 		// Resuming a long session draws its whole history at once. Translating all of it oldest-first would
 		// keep the reply being read waiting for minutes, so the newest go first and the oldest are dropped.
 		if (backlog.length > MAX_BACKLOG) waiting.delete(backlog.shift() as string);
-		if (running < MAX_DISPLAY_REQUESTS) {
+		startRequests();
+	}
+
+	function startRequests(): void {
+		const limit = Date.now() < plamoRetryAt ? MAX_FALLBACK_BATCH : MAX_DISPLAY_REQUESTS;
+		while (backlog.length > 0 && running < limit) {
 			running++;
 			void drain();
 		}
@@ -304,11 +361,12 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 		for (let text = backlog.pop(); text !== undefined; text = backlog.pop()) {
 			if (Date.now() >= retryAt) {
 				try {
-					cache.set(text, await translate(text, "ja"));
+					const translated = await translate(send, text, "ja", { timeoutMs: REQUEST_TIMEOUT_MS, paced: true });
+					cache.set(text, translated);
 					if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
 				} catch (error) {
 					retryAt = Date.now() + RETRY_AFTER_MS;
-					pi.logger.warn("PLaMo translation failed; replies draw untranslated", { error });
+					pi.logger.warn("Translation failed; replies draw untranslated", { error });
 				}
 			}
 			const replies = waiting.get(text) ?? [];
@@ -316,6 +374,7 @@ export default function plamoTranslate(pi: ExtensionAPI): void {
 			const pending = [...waiting.values()];
 			// Redraw a reply once, when its last block lands: redrawing one already in scrollback rebuilds the scrollback.
 			for (const reply of replies) if (!pending.some(set => set.has(reply))) ui?.rerenderMessage(reply);
+			startRequests();
 		}
 		running--;
 	}
