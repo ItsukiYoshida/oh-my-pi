@@ -145,6 +145,23 @@ describe("interactive extension suspension", () => {
 		expect(chat()).toContain("Read this NOW.");
 	});
 
+	it("passes shown thinking through text renderers, marked as thinking", async () => {
+		cfgExtensionAssistantTextRenderers.set(mode.settings, true);
+		await startExtensions([
+			pi => pi.registerAssistantTextRenderer(({ kind, text }) => `${kind.toUpperCase()}: ${text}`),
+		]);
+		void mode.getUserInput();
+		const message = createAssistantMessage("Read this now.");
+		session.sessionManager.appendMessage({
+			...message,
+			content: [{ type: "thinking", thinking: "Weigh the options." }, ...message.content],
+			timestamp: 1,
+		});
+		await mode.renderInitialMessages();
+		expect(chat()).toContain("THINKING: Weigh the options.");
+		expect(chat()).toContain("TEXT: Read this now.");
+	});
+
 	it("redraws a transcript replay that was building when the extension was suspended", async () => {
 		const runner = await initWithShoutingExtension();
 		await mode.renderInitialMessages();
